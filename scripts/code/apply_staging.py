@@ -184,6 +184,26 @@ def main() -> int:
     if changes:
         _reset_changes_template()
 
+    # 自动统一版本号：改过的脚本自动递增 SCRIPT_VERSION 并同步 MODULE_INFO，
+    # 用户/AI 漏写也不会被 6_预检 拦住。
+    try:
+        import auto_version
+        bumped = auto_version.sync_changed_scripts(
+            new_dir / "code", current_dir / "code"
+        )
+        if bumped:
+            print()
+            print("  [版本号自动统一]")
+            for b in bumped:
+                mo = b.get("module_old")
+                extra = f"（MODULE_INFO 原为 {mo}，已对齐）" if mo and mo != b["new"] else ""
+                print(f"    {b['name']}: {b['old']} -> {b['new']}{extra}")
+        else:
+            print("  [版本号] 无需调整（改动未涉及带版本号的业务脚本）")
+    except Exception as e:
+        print(f"  [警告] 版本号自动统一失败: {e}")
+        print(f"         请手动确认 SCRIPT_VERSION 与 MODULE_INFO.version 一致")
+
     print()
     print(f"[OK] 已生成 releases/{new_version}/")
     print(f"[下一步] 双击 6_预检.bat")
