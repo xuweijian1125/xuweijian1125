@@ -1,0 +1,201 @@
+"""04_percentile.py
+
+职责：
+- 读 data/features/features_history.parquet；
+- 对每个 code 算：
+  1) 5个变化率/持续性字段（距墙变化、GEX变化、量比趋势、动量衰减、贴墙次数）；
+  2) 每个特征的历史分位（含当天，不含未来）；
+- 输出 features_pct_{date}.parquet；
+- 数据不足 60 天时标 cold_start=true。
+
+不做：
+- 不出信号；
+- 不改历史库。
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+from typing import List
+
+import numpy as np
+import pandas as pd
+
+SCRIPT_VERSION = "0.2.0"
+
+PCT_FEATURES = [
+    "atm_iv", "hv", "iv_hv_ratio", "pcr_oi", "gex_std",
+    "dist_put_pct", "dist_call_pct", "skew_near", "term_near_far",
+    "chg", "ret5", "ret20", "ret60",
+    "volratio", "turnover", "mainnet", "ma5dist", "amount",
+]
+
+WINDOWS = [60, 120, 252]
+MAIN_WINDOW = 252
+MIN_SAMPLE = 60
+# ============ MODULE_INFO（update_map.py 读取，勿删）============
+MODULE_INFO = {
+    "name": "04_percentile.py",
+    "version": SCRIPT_VERSION,
+    "inputs": ["data/features/features_history.parquet"],
+    "outputs": ["data/features/features_pct_{date}.parquet"],
+    "key_functions": ["compute_for_code", "compute_derived", "_pct_of"],
+    "known_pitfalls": [
+        "首日所有变化率全NaN是正常，第2天volratio_trend有值，第6天diff(5)有值",
+        "分位窗口252，另有60/120辅助，MIN_SAMPLE=60标cold_start",
+        "_pct_of要求至少10个有效值才返回，否则NaN",
+    ],
+}
+# ================================================================
+
+def _pct_of(values: np.ndarray, current: float) -> float:
+    valid = values[~np.isnan(values)]
+    if len(valid) < 10 or np.isnan(current):
+        return np.nan
+    return float((valid < current).mean() * 100.0)
+
+
+def _num(g: pd.DataFrame, col: str) -> pd.Series:
+    if col not in g.columns:
+        return pd.Series(np.nan, index=g.index, dtype=float)
+    return pd.to_numeric(g[col], errors="coerce")
+
+
+def compute_derived(g: pd.DataFrame) -> pd.DataFrame:
+    """变化率/持续性字段。需要按 date 升序。
+    第一天所有结果都是 NaN，这是正确行为。
+    """
+    g = g.sort_values("date").reset_index(drop=True)
+    out = g.copy()
+
+    # 1) 距墙变化（5日）
+    dp = _num(g, "dist_put_pct")
+    dc = _num(g, "dist_call_pct")
+    out["dist_put_chg_5d"] = dp.diff(5)
+    out["dist_call_chg_5d"] = dc.diff(5)
+
+    # 2) GEX_std 变化（5日）
+    gex = _num(g, "gex_std")
+    out["gex_std_chg_5d"] = gex.diff(5)
+
+    # 3) 量比趋势：今日量比 / 5日均量比
+    vr = _num(g, "volratio")
+    ma5 = vr.rolling(5, min_periods=2).mean()
+    out["volratio_trend"] = vr / ma5.replace(0, np.nan)
+
+    # 4) 动量衰减：5日涨幅 - 20日涨幅/4
+    r5 = _num(g, "ret5")
+    r20 = _num(g, "ret20")
+    out["momentum_decay"] = r5 - r20 / 4.0
+
+    # 5) 贴墙次数：距最近墙 <1% 的天数
+    state = g["wall_state"].astype(str) if "wall_state" in g.columns else pd.Series("", index=g.index)
+    abs_dp = dp.abs()
+    abs_dc = dc.abs()
+    nearest = pd.concat([abs_dp, abs_dc], axis=1).min(axis=1)
+    out["dist_nearest_wall_pct"] = nearest
+    flag = (nearest < 1.0).fillna(False).astype(int)
+    flag = flag.where(state == "钉区间", 0)
+    out["near_wall_flag"] = flag
+    out["wall_test_count_5d"] = flag.rolling(5, min_periods=1).sum().astype(int)
+    out["wall_test_count_20d"] = flag.rolling(20, min_periods=1).sum().astype(int)
+
+    return out
+
+
+def compute_for_code(g: pd.DataFrame) -> pd.DataFrame:
+    g = g.sort_values("date").reset_index(drop=True)
+    out = compute_derived(g)
+
+    for feat in PCT_FEATURES:
+        if feat not in g.columns:
+            out[f"{feat}_pct"] = np.nan
+            for w in WINDOWS:
+                out[f"{feat}_pct_{w}"] = np.nan
+            continue
+
+        vals = pd.to_numeric(g[feat], errors="coerce").values
+        pcts = np.full(len(vals), np.nan)
+        for i in range(len(vals)):
+            start = max(0, i - MAIN_WINDOW + 1)
+            pcts[i] = _pct_of(vals[start:i + 1], vals[i])
+        out[f"{feat}_pct"] = pcts
+
+        for w in WINDOWS:
+            wp = np.full(len(vals), np.nan)
+            for i in range(len(vals)):
+                start = max(0, i - w + 1)
+                wp[i] = _pct_of(vals[start:i + 1], vals[i])
+            out[f"{feat}_pct_{w}"] = wp
+
+    sample_days = np.arange(1, len(g) + 1)
+    out["sample_days"] = sample_days
+    out["cold_start"] = sample_days < MIN_SAMPLE
+    return out
+
+
+def run(features_dir: str, data_date: str) -> int:
+    feat_path = Path(features_dir)
+    history_file = feat_path / "features_history.parquet"
+    if not history_file.exists():
+        print(f"[错误] 未找到历史特征库: {history_file}，先跑 03")
+        return 1
+
+    hist = pd.read_parquet(history_file)
+    if hist.empty:
+        print("[错误] 历史特征库为空")
+        return 1
+
+    print(f"[输入] 历史特征 {len(hist)} 行 / {hist['date'].nunique()} 个交易日")
+
+    parts: List[pd.DataFrame] = []
+    for code, g in hist.groupby("code"):
+        parts.append(compute_for_code(g))
+    out = pd.concat(parts, ignore_index=True, sort=False)
+
+    today = out[out["date"] == data_date].copy()
+    if today.empty:
+        print(f"[警告] 历史库中没有日期 {data_date}，仍输出全量分位表")
+    else:
+        print(f"[OK] {data_date} 当天 {len(today)} 行")
+
+    out_file = feat_path / f"features_pct_{data_date}.parquet"
+    out.to_parquet(out_file, index=False)
+    print(f"[OK] 分位+变化率表 -> {out_file}")
+
+    if not today.empty:
+        n_total = len(today)
+        n_cold = int(today["cold_start"].sum())
+        print(f"[分位] 当天 cold_start: {n_cold}/{n_total}")
+        if n_cold == n_total:
+            print("[提示] 全部冷启动，分位不可信，只作观察")
+        sample_max = int(today["sample_days"].max())
+        print(f"[分位] 最大样本天数: {sample_max}")
+
+        # 变化率可用性检查
+        for col, label in [
+            ("dist_put_chg_5d", "距PutWall变化"),
+            ("gex_std_chg_5d", "GEX变化"),
+            ("volratio_trend", "量比趋势"),
+            ("momentum_decay", "动量衰减"),
+            ("wall_test_count_5d", "贴墙次数5日"),
+        ]:
+            if col in today.columns:
+                n_ok = int(today[col].notna().sum())
+                print(f"[变化率] {label}: {n_ok}/{n_total} 有值")
+
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--date", required=True)
+    parser.add_argument("--features-dir", default="data/features")
+    args = parser.parse_args()
+    sys.exit(run(args.features_dir, args.date))
+
+
+if __name__ == "__main__":
+    main()

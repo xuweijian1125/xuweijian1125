@@ -1,0 +1,11 @@
+双击 4_开始改动.bat
+   ↓
+把 工作区/02–05 发给 AI + 需求
+   ↓
+AI 给 changes.json（必须带 update_constant SCRIPT_VERSION，这次我漏了）
+   ↓
+粘贴到 工作区/06_改动声明.json
+   ↓
+双击 5_应用暂存.bat → 6_预检.bat → 7_验证.bat
+   ↓
+双击 2_切换版本.bat（输入版本号）→ 一键运行.bat

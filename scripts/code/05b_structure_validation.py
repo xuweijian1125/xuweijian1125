@@ -1,0 +1,906 @@
+"""05b_structure_validation.py (v0.1.0)
+
+结构标签 + 事件研究 + 提前量 + 条件胜率 + 基线对比。
+完全独立，不改动 00-07 的任何规则和逻辑。
+
+定位：
+- 05 回答"期权特征本身有没有预测力"（探索性验证）；
+- 08 回答"东风（结构标签）作为加分项，有没有增量价值"（确认性验证）。
+
+输入：
+- data/features/features_history.parquet（03/04 产出，标的级）
+- data/indicators/indicators_{date}.parquet（02 产出，合约级；可选，缺失自动降级）
+
+输出：
+- data/validation/structure_{date}.parquet（当日结构标签）
+- data/validation/structure_events_history.parquet（事件累积，按 date+code 去重）
+- data/validation/structure_report_{date}.xlsx（多 sheet）
+- data/validation/structure_summary_{date}.md（人看的摘要）
+
+不做：
+- 不出交易信号；
+- 不改 features_history；
+- 不改 06 日报；
+- 不改 07 评分卡。
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import platform
+import sys
+from dataclasses import dataclass, field, asdict
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+import numpy as np
+import pandas as pd
+
+SCRIPT_VERSION = "0.1.0"
+
+# ============ 结构标签阈值（看到结果前写死；改阈值请打时间戳）============
+STRUCTURE_THRESHOLDS = {
+    "iv_chg_high_pct": 0.90,
+    "iv_chg_low_pct": 0.60,
+    "term_slope_flat_pct": 0.70,
+    "liquid_ratio_min": 0.50,
+    "mechanical_gamma_conc": 0.50,
+    "mechanical_oi_top_pct": 0.10,
+    "mechanical_round_tol": 0.01,
+    # 分位缺失时的绝对值兜底
+    "abs_far_iv_high": 0.010,
+    "abs_near_iv_low": 0.005,
+    "abs_event_both": 0.015,
+}
+
+HORIZONS = [1, 3, 5, 10, 20]
+MIN_EVENTS_PER_LABEL = 5
+MIN_DAYS_FOR_PCT = 10
+ROLLING_WINDOW = 60
+
+STRUCTURE_LABELS = ["A_forward", "B_event", "C_noise", "D_hedge", "E_normal"]
+
+# ============ MODULE_INFO ============
+MODULE_INFO = {
+    "name": "05b_structure_validation.py",
+    "version": SCRIPT_VERSION,
+    "inputs": [
+        "data/features/features_history.parquet",
+        "data/indicators/indicators_{date}.parquet（可选）",
+    ],
+    "outputs": [
+        "data/validation/structure_{date}.parquet",
+        "data/validation/structure_events_history.parquet",
+        "data/validation/structure_report_{date}.xlsx",
+        "data/validation/structure_summary_{date}.md",
+    ],
+    "key_functions": [
+        "compute_structure_labels", "define_events",
+        "compute_lead_time", "stratified_event_study",
+        "conditional_hit_rate", "baseline_compare",
+    ],
+    "known_pitfalls": [
+        "08 完全独立，00-07 零改动；只读 features_history 和 indicators",
+        "indicators parquet 缺失时降级为粗粒度标签（无 liquid/mechanical）",
+        "结构标签阈值写死；看到 60 天结果前不得修改；修改必须打时间戳",
+        "date 字段在 features_history 里是字符串，08 内部统一字符串比较",
+        "far_oi_chg_1d 用 groupby diff 计算，features_history 里没有现成字段",
+        "分位缺失时用绝对值兜底，但报告里必须标 cold_start_fallback=True",
+        "A_forward 方向由 skew_chg 符号决定；B_event 方向由 near_skew_chg 符号决定",
+        "条件胜率只对 A_forward 事件计算；样本<3 不下结论",
+        "事件历史按 (date, code, structure_label) 去重，同日重跑不重复",
+        "08 不写回任何原表；只追加 structure_events_history",
+    ],
+}
+# ================================================================
+
+
+@dataclass
+class StructureManifest:
+    script: str = "08_structure_validation.py"
+    version: str = SCRIPT_VERSION
+    python: str = ""
+    run_time: str = ""
+    data_date: str = ""
+    features_file: str = ""
+    indicators_file: str = ""
+    structure_file: str = ""
+    events_file: str = ""
+    report_file: str = ""
+    summary_file: str = ""
+    n_underlying: int = 0
+    n_events_today: int = 0
+    n_events_total: int = 0
+    label_distribution: Dict[str, int] = field(default_factory=dict)
+    thresholds_snapshot: Dict[str, Any] = field(default_factory=dict)
+    cold_start_fallback: bool = False
+    errors: List[str] = field(default_factory=list)
+    warnings: List[str] = field(default_factory=list)
+    infos: List[str] = field(default_factory=list)
+
+    def add_error(self, msg: str): self.errors.append(msg)
+    def add_warning(self, msg: str): self.warnings.append(msg)
+    def add_info(self, msg: str): self.infos.append(msg)
+
+
+# ---------------------------------------------------------------------------
+# 工具
+# ---------------------------------------------------------------------------
+
+def _num(v, default=np.nan) -> float:
+    try:
+        f = float(v)
+        return f if not np.isnan(f) else default
+    except Exception:
+        return default
+
+
+def _rolling_pct_rank(s: pd.Series, window: int = ROLLING_WINDOW,
+                      min_periods: int = MIN_DAYS_FOR_PCT) -> pd.Series:
+    """当前值在过去 window 个历史值中的分位（0-1）。不含当前值本身。"""
+    vals = s.values.astype(float)
+    out = np.full(len(vals), np.nan)
+    for i in range(len(vals)):
+        start = max(0, i - window)
+        hist = vals[start:i]
+        cur = vals[i]
+        if np.isnan(cur):
+            continue
+        valid = hist[~np.isnan(hist)]
+        if len(valid) < min_periods:
+            continue
+        out[i] = float((valid < cur).mean())
+    return pd.Series(out, index=s.index)
+
+
+def _enrich_with_changes(features: pd.DataFrame) -> pd.DataFrame:
+    """在 features_history 上算 1 日变化 + 60 日 rolling 分位。
+
+    不覆盖原列，只新增 *_chg_1d 和 *_chg_pct。
+    """
+    df = features.sort_values(["code", "date"]).copy()
+
+    change_targets = [
+        "near_atm_iv", "far_atm_iv", "mid_atm_iv",
+        "near_skew", "far_skew", "mid_skew",
+        "near_pcr", "far_pcr",
+        "near_gex", "far_gex",
+        "term_slope_iv", "term_slope_skew", "term_slope_pcr",
+        "near_oi", "far_oi", "near_oi_share", "far_oi_share",
+    ]
+
+    for feat in change_targets:
+        if feat not in df.columns:
+            continue
+        df[f"{feat}_chg_1d"] = df.groupby("code")[feat].diff(1)
+        df[f"{feat}_chg_pct"] = df.groupby("code")[f"{feat}_chg_1d"].transform(
+            lambda s: _rolling_pct_rank(s)
+        )
+
+    return df
+
+
+# ---------------------------------------------------------------------------
+# 合约级：流动性过滤 + 机械对冲识别（只在 indicators parquet 存在时跑）
+# ---------------------------------------------------------------------------
+
+def _find_time_col(df: pd.DataFrame) -> Optional[str]:
+    for c in ["last_time", "最新时间", "时间", "snapshot_time"]:
+        if c in df.columns:
+            return c
+    return None
+
+
+def _parse_lt(t: str) -> Optional[str]:
+    """把各种时间格式归一成 'HH:MM:SS' 字符串，用于比较。失败返回 None。"""
+    s = str(t).strip()
+    if not s:
+        return None
+    # 含日期：取最后一段
+    if " " in s:
+        s = s.split(" ")[-1]
+    parts = s.split(":")
+    if len(parts) < 2:
+        return None
+    try:
+        hh = int(parts[0])
+        mm = int(parts[1])
+        ss = int(parts[2]) if len(parts) > 2 else 0
+        return f"{hh:02d}:{mm:02d}:{ss:02d}"
+    except Exception:
+        return None
+
+
+def _mark_contract_liquidity(df: pd.DataFrame) -> pd.DataFrame:
+    df = df.copy()
+    vol = pd.to_numeric(df.get("volume"), errors="coerce").fillna(0)
+    oi = pd.to_numeric(df.get("oi"), errors="coerce").fillna(0)
+
+    lt_col = _find_time_col(df)
+    if lt_col is not None:
+        lt_norm = df[lt_col].apply(_parse_lt)
+        lt_ok = lt_norm.apply(lambda x: (x is not None) and (x >= "14:55:00"))
+        lt_ok = lt_ok.fillna(True)  # 时间缺失不阻断
+    else:
+        lt_ok = pd.Series(True, index=df.index)
+
+    df["is_liquid"] = (vol >= 10) & (oi >= 100) & lt_ok
+    return df
+
+
+def _mark_mechanical_hedge(df: pd.DataFrame) -> pd.DataFrame:
+    """按 underlying × expire 判断是否机械对冲区。"""
+    df = df.copy()
+    df["mechanical_flag"] = False
+
+    if "strike_price" not in df.columns or "spot_price" not in df.columns:
+        return df
+
+    for (u, e), g in df.groupby(["underlying_code", "expire_date"], dropna=False):
+        if len(g) < 4:
+            continue
+        spot_series = pd.to_numeric(g["spot_price"], errors="coerce").dropna()
+        if spot_series.empty:
+            continue
+        spot = float(spot_series.iloc[0])
+        if spot <= 0:
+            continue
+
+        g2 = g.copy()
+        g2["oi_num"] = pd.to_numeric(g2["oi"], errors="coerce").fillna(0)
+        g2["strike_num"] = pd.to_numeric(g2["strike_price"], errors="coerce")
+        g2 = g2.dropna(subset=["strike_num"])
+        if g2.empty:
+            continue
+
+        strike_oi = g2.groupby("strike_num")["oi_num"].sum().sort_values(ascending=False)
+        if strike_oi.empty or strike_oi.sum() <= 0:
+            continue
+
+        top_n = max(1, int(len(strike_oi) * STRUCTURE_THRESHOLDS["mechanical_oi_top_pct"]))
+        top_strikes = strike_oi.head(top_n).index.tolist()
+
+        step = 0.10 if spot > 2 else 0.05
+        near_round = 0
+        for k in top_strikes:
+            dist = abs(k - round(k / step) * step) / spot
+            if dist < STRUCTURE_THRESHOLDS["mechanical_round_tol"]:
+                near_round += 1
+
+        gex_abs = pd.to_numeric(g2.get("gex_raw"), errors="coerce").abs().fillna(0)
+        gamma_share = 0.0
+        if gex_abs.sum() > 0:
+            gamma_share = float(
+                gex_abs[g2["strike_num"].isin(top_strikes)].sum() / gex_abs.sum()
+            )
+
+        if (near_round >= max(1, int(len(top_strikes) * 0.5))
+                and gamma_share >= STRUCTURE_THRESHOLDS["mechanical_gamma_conc"]):
+            mask = (df["underlying_code"] == u) & (df["expire_date"] == e)
+            df.loc[mask, "mechanical_flag"] = True
+
+    return df
+
+
+def _aggregate_contract_flags(indicators: pd.DataFrame) -> pd.DataFrame:
+    """合约级 -> 标的级：liquid_ratio + mechanical_flag。"""
+    if indicators is None or indicators.empty:
+        return pd.DataFrame(columns=["code", "liquid_ratio", "mechanical_flag"])
+
+    ind = _mark_contract_liquidity(indicators)
+    ind = _mark_mechanical_hedge(ind)
+
+    liquid = ind.groupby("underlying_code").agg(
+        n_contracts=("is_liquid", "size"),
+        n_liquid=("is_liquid", "sum"),
+    ).reset_index()
+    liquid["liquid_ratio"] = liquid["n_liquid"] / liquid["n_contracts"].replace(0, np.nan)
+
+    mech = ind.groupby("underlying_code")["mechanical_flag"].any().reset_index()
+    mech.columns = ["underlying_code", "mechanical_flag"]
+
+    out = liquid.merge(mech, on="underlying_code", how="left")
+    out = out.rename(columns={"underlying_code": "code"})
+    return out[["code", "liquid_ratio", "mechanical_flag"]]
+
+
+# ---------------------------------------------------------------------------
+# 结构标签
+# ---------------------------------------------------------------------------
+
+def _label_structure(row, thresholds: Dict[str, float]) -> str:
+    liquid_ratio = _num(row.get("liquid_ratio"))
+    near_iv = _num(row.get("near_atm_iv"))
+    if pd.isna(near_iv):
+        return "C_noise"
+    if pd.notna(liquid_ratio) and liquid_ratio < thresholds["liquid_ratio_min"]:
+        return "C_noise"
+
+    far_iv_pct = _num(row.get("far_atm_iv_chg_pct"))
+    near_iv_pct = _num(row.get("near_atm_iv_chg_pct"))
+    term_pct = _num(row.get("term_slope_iv_chg_pct"))
+    far_iv_abs = _num(row.get("far_atm_iv_chg_1d"))
+    near_iv_abs = _num(row.get("near_atm_iv_chg_1d"))
+    near_skew_chg = _num(row.get("near_skew_chg_1d"))
+    far_oi_chg = _num(row.get("far_oi_chg_1d"))
+    mechanical = bool(row.get("mechanical_flag", False))
+
+    far_high = (
+        (pd.notna(far_iv_pct) and far_iv_pct > thresholds["iv_chg_high_pct"])
+        or (pd.notna(far_iv_abs) and far_iv_abs > thresholds["abs_far_iv_high"])
+    )
+    near_low = (
+        (pd.notna(near_iv_pct) and near_iv_pct < thresholds["iv_chg_low_pct"])
+        or (pd.notna(near_iv_abs) and abs(near_iv_abs) < thresholds["abs_near_iv_low"])
+    )
+    near_high = (
+        (pd.notna(near_iv_pct) and near_iv_pct > thresholds["iv_chg_high_pct"])
+        or (pd.notna(near_iv_abs) and near_iv_abs > thresholds["abs_event_both"])
+    )
+
+    # A_forward：远月单独变化 + 持仓或 skew 同向
+    oi_up = pd.notna(far_oi_chg) and far_oi_chg > 0
+    skew_same = (
+        pd.notna(near_skew_chg) and pd.notna(far_iv_abs)
+        and np.sign(near_skew_chg) == np.sign(far_iv_abs)
+    )
+    if far_high and near_low and (oi_up or skew_same):
+        return "A_forward"
+
+    # B_event：近远月同向大幅变化
+    both_large = (
+        (pd.notna(far_iv_abs) and abs(far_iv_abs) > thresholds["abs_event_both"])
+        and (pd.notna(near_iv_abs) and abs(near_iv_abs) > thresholds["abs_event_both"])
+    )
+    if both_large or (far_high and near_high):
+        return "B_event"
+
+    # D_hedge
+    if mechanical:
+        return "D_hedge"
+
+    return "E_normal"
+
+
+def _event_direction(row) -> str:
+    label = row.get("structure_label", "")
+    near_skew_chg = _num(row.get("near_skew_chg_1d"))
+    far_skew_chg = _num(row.get("far_skew_chg_1d"))
+    near_iv_chg = _num(row.get("near_atm_iv_chg_1d"))
+
+    if label == "A_forward":
+        if pd.notna(near_skew_chg):
+            return "bearish" if near_skew_chg > 0 else "bullish"
+        if pd.notna(far_skew_chg):
+            return "bearish" if far_skew_chg > 0 else "bullish"
+        if pd.notna(near_iv_chg):
+            return "bearish" if near_iv_chg > 0 else "bullish"
+    elif label == "B_event":
+        if pd.notna(near_skew_chg):
+            return "bearish" if near_skew_chg > 0 else "bullish"
+        if pd.notna(near_iv_chg):
+            return "bearish" if near_iv_chg > 0 else "bullish"
+    return "unknown"
+
+
+def compute_structure_labels(
+    features_ext: pd.DataFrame,
+    date: str,
+    indicators: Optional[pd.DataFrame],
+    thresholds: Dict[str, float],
+) -> pd.DataFrame:
+    """对当日每个标的生成结构标签。"""
+    today = features_ext[features_ext["date"] == date].copy()
+    if today.empty:
+        return pd.DataFrame()
+
+    flags = _aggregate_contract_flags(indicators)
+    if not flags.empty:
+        today = today.merge(flags, on="code", how="left")
+    else:
+        today["liquid_ratio"] = np.nan
+        today["mechanical_flag"] = False
+
+    # merge 后没有 indicators 的标的（B 区）mechanical_flag 是 NaN，统一填 False
+    if "mechanical_flag" in today.columns:
+        today["mechanical_flag"] = today["mechanical_flag"].fillna(False).astype(bool)
+    else:
+        today["mechanical_flag"] = False
+    if "liquid_ratio" not in today.columns:
+        today["liquid_ratio"] = np.nan
+
+    rows = []
+    for _, r in today.iterrows():
+        label = _label_structure(r, thresholds)
+        mf = r.get("mechanical_flag", False)
+        if mf is None or (isinstance(mf, float) and pd.isna(mf)):
+            mf = False
+        row = {
+            "date": date,
+            "code": r["code"],
+            "structure_label": label,
+            "liquid_ratio": r.get("liquid_ratio"),
+            "mechanical_flag": bool(mf),
+            "near_atm_iv": r.get("near_atm_iv"),
+            "far_atm_iv": r.get("far_atm_iv"),
+            "near_atm_iv_chg_1d": r.get("near_atm_iv_chg_1d"),
+            "far_atm_iv_chg_1d": r.get("far_atm_iv_chg_1d"),
+            "near_atm_iv_chg_pct": r.get("near_atm_iv_chg_pct"),
+            "far_atm_iv_chg_pct": r.get("far_atm_iv_chg_pct"),
+            "term_slope_iv_chg_1d": r.get("term_slope_iv_chg_1d"),
+            "term_slope_iv_chg_pct": r.get("term_slope_iv_chg_pct"),
+            "near_skew_chg_1d": r.get("near_skew_chg_1d"),
+            "far_skew_chg_1d": r.get("far_skew_chg_1d"),
+            "far_oi_chg_1d": r.get("far_oi_chg_1d"),
+            "near_oi_share": r.get("near_oi_share"),
+            "far_oi_share": r.get("far_oi_share"),
+            "cold_start": bool(r.get("cold_start", True)),
+        }
+        rows.append(row)
+    return pd.DataFrame(rows)
+
+
+# ---------------------------------------------------------------------------
+# 事件定义
+# ---------------------------------------------------------------------------
+
+def define_events(structure: pd.DataFrame,
+                  thresholds: Dict[str, float]) -> pd.DataFrame:
+    if structure.empty:
+        return pd.DataFrame()
+
+    events = []
+    for _, r in structure.iterrows():
+        label = r.get("structure_label")
+        if label not in ("A_forward", "B_event"):
+            continue
+
+        core_high = False
+        for col in ("far_atm_iv_chg_pct", "near_skew_chg_pct", "far_skew_chg_pct"):
+            v = _num(r.get(col))
+            if pd.notna(v) and v > thresholds["iv_chg_high_pct"]:
+                core_high = True
+                break
+        if not core_high:
+            for col in ("far_atm_iv_chg_1d", "near_skew_chg_1d", "far_skew_chg_1d"):
+                v = _num(r.get(col))
+                if pd.notna(v) and abs(v) > thresholds["abs_event_both"]:
+                    core_high = True
+                    break
+        if not core_high:
+            continue
+
+        direction = _event_direction(r)
+        events.append({
+            "date": r["date"],
+            "code": r["code"],
+            "structure_label": label,
+            "event_direction": direction,
+            "far_atm_iv_chg_1d": r.get("far_atm_iv_chg_1d"),
+            "near_atm_iv_chg_1d": r.get("near_atm_iv_chg_1d"),
+            "term_slope_iv_chg_1d": r.get("term_slope_iv_chg_1d"),
+            "near_skew_chg_1d": r.get("near_skew_chg_1d"),
+            "far_skew_chg_1d": r.get("far_skew_chg_1d"),
+            "liquid_ratio": r.get("liquid_ratio"),
+            "mechanical_flag": r.get("mechanical_flag"),
+            "cold_start": r.get("cold_start"),
+        })
+    return pd.DataFrame(events)
+
+
+# ---------------------------------------------------------------------------
+# 未来收益 / 提前量 / 分层统计 / 条件胜率 / 基线对比
+# ---------------------------------------------------------------------------
+
+def build_forward_returns(features: pd.DataFrame) -> pd.DataFrame:
+    df = features.sort_values(["code", "date"]).copy()
+    for h in HORIZONS:
+        df[f"fwd_ret_{h}d"] = np.nan
+
+    for code, g in df.groupby("code"):
+        idx = g.index
+        c = pd.to_numeric(g["close"], errors="coerce").values.astype(float)
+        n = len(c)
+        for h in HORIZONS:
+            for i in range(n - h):
+                if np.isnan(c[i]) or c[i] <= 0:
+                    continue
+                window = c[i + 1:i + h + 1]
+                if np.any(np.isnan(window)):
+                    continue
+                df.at[idx[i], f"fwd_ret_{h}d"] = window[-1] / c[i] - 1
+    return df
+
+
+def attach_forward_returns(events: pd.DataFrame,
+                           features_fwd: pd.DataFrame) -> pd.DataFrame:
+    if events.empty:
+        return events
+    cols = ["code", "date"] + [f"fwd_ret_{h}d" for h in HORIZONS]
+    merged = events.merge(
+        features_fwd[cols], on=["code", "date"], how="left"
+    )
+    return merged
+
+
+def compute_lead_time(events_ret: pd.DataFrame) -> pd.DataFrame:
+    if events_ret.empty:
+        return events_ret
+    out = events_ret.copy()
+    out["first_correct_h"] = None
+    out["path_reverse"] = False
+
+    for i, r in out.iterrows():
+        direction = r.get("event_direction", "unknown")
+        if direction == "unknown":
+            continue
+        for h in HORIZONS:
+            ret = _num(r.get(f"fwd_ret_{h}d"))
+            if pd.isna(ret):
+                continue
+            if direction == "bullish" and ret > 0 and out.at[i, "first_correct_h"] is None:
+                out.at[i, "first_correct_h"] = h
+            elif direction == "bearish" and ret < 0 and out.at[i, "first_correct_h"] is None:
+                out.at[i, "first_correct_h"] = h
+        # 路径反向：5日累计收益反向超过 2%
+        ret5 = _num(r.get("fwd_ret_5d"))
+        if pd.notna(ret5):
+            if direction == "bullish" and ret5 < -0.02:
+                out.at[i, "path_reverse"] = True
+            elif direction == "bearish" and ret5 > 0.02:
+                out.at[i, "path_reverse"] = True
+    return out
+
+
+def stratified_event_study(events_lag: pd.DataFrame) -> pd.DataFrame:
+    if events_lag.empty:
+        return pd.DataFrame()
+    rows = []
+    for label in sorted(events_lag["structure_label"].dropna().unique()):
+        sub = events_lag[events_lag["structure_label"] == label]
+        n = len(sub)
+        row = {"structure_label": label, "n_events": n}
+        for h in HORIZONS:
+            hits, valid = 0, 0
+            for _, r in sub.iterrows():
+                ret = _num(r.get(f"fwd_ret_{h}d"))
+                direction = r.get("event_direction", "unknown")
+                if pd.isna(ret) or direction == "unknown":
+                    continue
+                valid += 1
+                if direction == "bullish" and ret > 0:
+                    hits += 1
+                elif direction == "bearish" and ret < 0:
+                    hits += 1
+            row[f"hit_rate_{h}d"] = round(hits / valid, 4) if valid >= 3 else None
+            row[f"n_valid_{h}d"] = valid
+        fc = pd.to_numeric(sub["first_correct_h"], errors="coerce").dropna()
+        row["lead_time_median"] = float(fc.median()) if len(fc) >= 3 else None
+        row["lead_time_mean"] = float(fc.mean()) if len(fc) >= 3 else None
+        row["path_reverse_rate"] = (
+            float(sub["path_reverse"].mean()) if n > 0 else None
+        )
+        row["confidence"] = (
+            "insufficient" if n < MIN_EVENTS_PER_LABEL else "ok"
+        )
+        rows.append(row)
+    return pd.DataFrame(rows)
+
+
+def conditional_hit_rate(events_lag: pd.DataFrame,
+                         features: pd.DataFrame,
+                         horizon: int = 5) -> pd.DataFrame:
+    """A_forward 东风 × 现货信号（direction_tag）一致时的胜率。"""
+    if events_lag.empty or "direction_tag" not in features.columns:
+        return pd.DataFrame()
+
+    a_ev = events_lag[events_lag["structure_label"] == "A_forward"]
+    if a_ev.empty:
+        return pd.DataFrame()
+
+    # 构建 (code, date) -> direction_tag 映射
+    tag_map = features.set_index(["code", "date"])["direction_tag"].to_dict()
+
+    rows = []
+    for direction in ("bullish", "bearish"):
+        sub = a_ev[a_ev["event_direction"] == direction]
+        hits, total = 0, 0
+        for _, r in sub.iterrows():
+            tag = str(tag_map.get((r["code"], r["date"]), "") or "")
+            signal_dir = (
+                "bullish" if tag.startswith("偏强") else
+                "bearish" if tag.startswith("偏弱") else
+                "neutral"
+            )
+            if signal_dir != direction:
+                continue
+            ret = _num(r.get(f"fwd_ret_{horizon}d"))
+            if pd.isna(ret):
+                continue
+            total += 1
+            if direction == "bullish" and ret > 0:
+                hits += 1
+            elif direction == "bearish" and ret < 0:
+                hits += 1
+        rows.append({
+            "event_direction": direction,
+            "signal_matches_wind": True,
+            "n": total,
+            "hit_rate": round(hits / total, 4) if total >= 3 else None,
+            "horizon": horizon,
+        })
+    return pd.DataFrame(rows)
+
+
+def baseline_compare(events_lag: pd.DataFrame,
+                     features: pd.DataFrame,
+                     horizon: int = 5) -> pd.DataFrame:
+    """结构标签事件 vs 朴素趋势（过去5日方向）。"""
+    if events_lag.empty:
+        return pd.DataFrame()
+
+    df = features.sort_values(["code", "date"]).copy()
+    ret5_map = df.set_index(["code", "date"])["ret5"].to_dict()
+
+    rows = []
+    for label in sorted(events_lag["structure_label"].dropna().unique()):
+        sub = events_lag[events_lag["structure_label"] == label]
+        n = len(sub)
+        trend_agree, trend_total = 0, 0
+        for _, r in sub.iterrows():
+            r5 = _num(ret5_map.get((r["code"], r["date"])))
+            direction = r.get("event_direction", "unknown")
+            if pd.isna(r5) or direction == "unknown":
+                continue
+            trend_dir = "bullish" if r5 > 0 else "bearish"
+            trend_total += 1
+            if trend_dir == direction:
+                trend_agree += 1
+        rows.append({
+            "structure_label": label,
+            "n_events": n,
+            "trend_agreement_rate": (
+                round(trend_agree / trend_total, 4) if trend_total > 0 else None
+            ),
+            "horizon": horizon,
+        })
+    return pd.DataFrame(rows)
+
+
+# ---------------------------------------------------------------------------
+# 主流程
+# ---------------------------------------------------------------------------
+
+def _append_events(events_today: pd.DataFrame,
+                   history_file: Path) -> pd.DataFrame:
+    if events_today.empty:
+        return pd.DataFrame()
+    history_file.parent.mkdir(parents=True, exist_ok=True)
+    if history_file.exists():
+        hist = pd.read_parquet(history_file)
+        key_cols = [c for c in ("date", "code", "structure_label") if c in hist.columns]
+        if key_cols and key_cols == ["date", "code", "structure_label"]:
+            hist = hist.merge(
+                events_today[key_cols].assign(_drop=1),
+                on=key_cols, how="left"
+            )
+            hist = hist[hist["_drop"].isna()].drop(columns=["_drop"])
+        combined = pd.concat([hist, events_today], ignore_index=True, sort=False)
+    else:
+        combined = events_today.copy()
+    combined = combined.sort_values(["date", "code"]).reset_index(drop=True)
+    combined.to_parquet(history_file, index=False)
+    return combined
+
+
+def run(indicators_dir: str, features_dir: str, validation_dir: str,
+        data_date: str) -> StructureManifest:
+    m = StructureManifest()
+    m.run_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    m.python = platform.python_version()
+    m.data_date = data_date
+    m.thresholds_snapshot = dict(STRUCTURE_THRESHOLDS)
+
+    feat_file = Path(features_dir) / "features_history.parquet"
+    if not feat_file.exists():
+        m.add_error(f"未找到 {feat_file}，先跑 03/04")
+        return m
+    m.features_file = str(feat_file)
+
+    ind_candidates = [
+        Path(indicators_dir) / f"indicators_{data_date}.parquet",
+        Path(indicators_dir) / f"indicators_{data_date[:4]}-{data_date[4:6]}-{data_date[6:]}.parquet",
+    ]
+    ind_file = next((p for p in ind_candidates if p.exists()), None)
+    indicators = None
+    if ind_file is not None:
+        try:
+            indicators = pd.read_parquet(ind_file)
+            m.indicators_file = str(ind_file)
+        except Exception as e:
+            m.add_warning(f"indicators 读取失败，降级为粗粒度标签: {e}")
+    else:
+        tried = " 或 ".join(p.name for p in ind_candidates)
+        m.add_warning(
+            f"未找到 {tried}，降级为粗粒度标签"
+            f"（无 liquid_ratio / mechanical_flag）"
+        )
+
+    features = pd.read_parquet(feat_file)
+    if features.empty:
+        m.add_error("features_history 为空")
+        return m
+
+    # 当日是否有数据
+    today_rows = features[features["date"] == data_date]
+    if today_rows.empty:
+        m.add_error(f"features_history 里没有 date={data_date} 的行")
+        return m
+    m.n_underlying = int(today_rows["code"].nunique())
+
+    # 冷启动判定：当日所有标的 cold_start 为真
+    if "cold_start" in today_rows.columns:
+        m.cold_start_fallback = bool(today_rows["cold_start"].all())
+
+    # 1. 变化 + 分位
+    features_ext = _enrich_with_changes(features)
+
+    # 2. 结构标签
+    structure = compute_structure_labels(
+        features_ext, data_date, indicators, STRUCTURE_THRESHOLDS
+    )
+    if structure.empty:
+        m.add_error("结构标签为空")
+        return m
+
+    # 3. 事件
+    events_today = define_events(structure, STRUCTURE_THRESHOLDS)
+    m.n_events_today = len(events_today)
+    m.label_distribution = (
+        structure["structure_label"].value_counts().to_dict()
+    )
+
+    # 4. 事件历史
+    validation_path = Path(validation_dir)
+    validation_path.mkdir(parents=True, exist_ok=True)
+    events_hist_file = validation_path / "structure_events_history.parquet"
+    events_hist = _append_events(events_today, events_hist_file)
+    m.n_events_total = len(events_hist)
+    m.events_file = str(events_hist_file)
+
+    # 5. 未来收益 + 合并
+    features_fwd = build_forward_returns(features_ext)
+    events_with_ret = attach_forward_returns(events_hist, features_fwd)
+
+    # 6. 提前量
+    events_lag = compute_lead_time(events_with_ret)
+
+    # 7. 分层事件研究
+    strat = stratified_event_study(events_lag)
+
+    # 8. 条件胜率
+    cond = conditional_hit_rate(events_lag, features, horizon=5)
+
+    # 9. 基线对比
+    base = baseline_compare(events_lag, features, horizon=5)
+
+    # 10. 输出
+    struct_file = validation_path / f"structure_{data_date}.parquet"
+    structure.to_parquet(struct_file, index=False)
+    m.structure_file = str(struct_file)
+
+    report_file = validation_path / f"structure_report_{data_date}.xlsx"
+    with pd.ExcelWriter(report_file, engine="openpyxl") as writer:
+        structure.to_excel(writer, sheet_name="today_structure", index=False)
+        if not events_today.empty:
+            events_today.to_excel(writer, sheet_name="today_events", index=False)
+        if not events_lag.empty:
+            events_lag.to_excel(writer, sheet_name="events_with_returns", index=False)
+        if not strat.empty:
+            strat.to_excel(writer, sheet_name="stratified_study", index=False)
+        if not cond.empty:
+            cond.to_excel(writer, sheet_name="conditional_hit", index=False)
+        if not base.empty:
+            base.to_excel(writer, sheet_name="baseline_compare", index=False)
+        pd.DataFrame([asdict(m)]).to_excel(
+            writer, sheet_name="manifest", index=False
+        )
+    m.report_file = str(report_file)
+
+    # 11. Markdown 摘要
+    md_lines = [
+        f"# 结构验证摘要 {data_date}\n",
+        f"- 生成：{datetime.now():%Y-%m-%d %H:%M:%S}",
+        f"- 标的：{m.n_underlying} | 当日事件：{m.n_events_today} | 累积事件：{m.n_events_total}",
+        f"- 冷启动兜底：{m.cold_start_fallback}",
+        f"- 合约级 indicators：{'有' if m.indicators_file else '无（粗粒度）'}",
+        "",
+        "> 08 完全独立，不改 00-07。只作观察，不构成交易信号。",
+        "> 结构标签阈值写死；看到 60 天结果前不得修改。\n",
+        "---\n",
+        "## 当日结构分布\n",
+    ]
+    if m.label_distribution:
+        dist_df = pd.DataFrame(
+            [{"label": k, "n": v} for k, v in m.label_distribution.items()]
+        ).sort_values("n", ascending=False)
+        md_lines.append(dist_df.to_markdown(index=False))
+        md_lines.append("")
+
+    if not strat.empty:
+        md_lines.append("## 分层事件研究（累积）\n")
+        md_lines.append(strat.to_markdown(index=False))
+        md_lines.append("")
+        if (strat["confidence"] == "insufficient").all():
+            md_lines.append(
+                f"> 每类事件数 < {MIN_EVENTS_PER_LABEL}，暂不下结论，只记录。\n"
+            )
+
+    if not cond.empty:
+        md_lines.append("## 条件胜率（A_forward × 现货信号一致）\n")
+        md_lines.append(cond.to_markdown(index=False))
+        md_lines.append("")
+
+    if not base.empty:
+        md_lines.append("## 基线对比（vs 朴素趋势）\n")
+        md_lines.append(base.to_markdown(index=False))
+        md_lines.append("")
+
+    md_lines.extend([
+        "---\n",
+        "## 怎么用这张报告\n",
+        "- 当日结构分布：看今天有没有 A_forward/B_event 事件。",
+        "- 分层事件研究：A_forward 的命中率是否高于 B_event 和随机。",
+        "- 提前量中位数：东风平均提前几天兑现；> 你判断窗口则无效。",
+        "- 路径反向率：东风方向对但中途反向的比例；过高则不能重仓。",
+        "- 条件胜率：东风与现货信号一致时，胜率是否高于单独用现货信号。",
+        "- 基线对比：结构标签方向是否与朴素趋势一致；一致则增量价值有限。",
+        "- 样本 < 5 的事件类别只记录，不下结论。",
+    ])
+
+    summary_file = validation_path / f"structure_summary_{data_date}.md"
+    with open(summary_file, "w", encoding="utf-8") as f:
+        f.write("\n".join(md_lines))
+    m.summary_file = str(summary_file)
+
+    # 12. manifest
+    manifest_file = validation_path / f"structure_manifest_{data_date}.json"
+    with open(manifest_file, "w", encoding="utf-8") as f:
+        json.dump(asdict(m), f, ensure_ascii=False, indent=2, default=str)
+
+    return m
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="结构标签 + 事件研究 + 提前量 + 条件胜率（完全独立，不改 00-07）"
+    )
+    parser.add_argument("--date", required=True)
+    parser.add_argument("--indicators-dir", default="data/indicators")
+    parser.add_argument("--features-dir", default="data/features")
+    parser.add_argument("--validation-dir", default="data/validation")
+    args = parser.parse_args()
+
+    m = run(args.indicators_dir, args.features_dir, args.validation_dir, args.date)
+
+    if m.errors:
+        print("[错误]")
+        for e in m.errors:
+            print(f"  - {e}")
+        sys.exit(1)
+
+    print(f"[OK] 结构标签 -> {m.structure_file}")
+    print(f"[OK] 事件历史 -> {m.events_file}（累积 {m.n_events_total} 条）")
+    print(f"[OK] 报告 -> {m.report_file}")
+    print(f"[OK] 摘要 -> {m.summary_file}")
+    for w in m.warnings:
+        print(f"[警告] {w}")
+    for i in m.infos:
+        print(f"[信息] {i}")
+    sys.exit(0)
+
+
+if __name__ == "__main__":
+    main()

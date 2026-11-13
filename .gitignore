@@ -1,0 +1,23 @@
+# 运行期产物与数据（体积大 / 不可由代码重建，另行归档备份）
+scripts/data/
+scripts/logs/
+scripts/releases/
+scripts/staging/
+scripts/工作区/
+scripts/snapshots/
+scripts/verify_tmp/
+scripts/reports/
+scripts/最新日报.md
+
+# Python 缓存
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# 修改前归档（体积大，不进版本库）
+backups/
+
+# 系统文件
+Thumbs.db
+desktop.ini
