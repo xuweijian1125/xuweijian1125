@@ -27,10 +27,37 @@ def _read_current() -> str:
     return CURRENT_FILE.read_text(encoding="utf-8").strip()
 
 
+def _version_key(name: str) -> tuple:
+    """把 vX.Y.Z 解析成数字元组用于排序。
+
+    旧实现用 sorted(d.name) 做字符串排序，导致：
+      v0.2.10 < v0.2.3（字符串比较 '1'<'3'）
+    于是 v0.2.3 的「上一版」被算成 v0.2.19，回滚方向错乱。
+    这里改为按数字段比较；无法解析的目录名排在最后，不参与回滚候选。
+    """
+    body = name[1:] if name.startswith("v") else name
+    parts = []
+    for seg in body.split("."):
+        if seg.isdigit():
+            parts.append(int(seg))
+        else:
+            # 形如 v1.2.3rc1：取前导数字，其余忽略
+            digits = ""
+            for ch in seg:
+                if ch.isdigit():
+                    digits += ch
+                else:
+                    break
+            parts.append(int(digits) if digits else -1)
+    return tuple(parts)
+
+
 def _list_versions() -> list[str]:
     if not RELEASES_DIR.exists():
         return []
-    return sorted(d.name for d in RELEASES_DIR.iterdir() if d.is_dir() and d.name.startswith("v"))
+    names = [d.name for d in RELEASES_DIR.iterdir()
+             if d.is_dir() and d.name.startswith("v")]
+    return sorted(names, key=_version_key)
 
 
 def main() -> int:

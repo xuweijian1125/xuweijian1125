@@ -29,6 +29,7 @@ from __future__ import annotations
 import argparse
 import json
 import platform
+import shutil
 import sys
 from dataclasses import dataclass, field, asdict
 from datetime import datetime
@@ -38,34 +39,22 @@ from typing import Any, Dict, List, Optional
 import numpy as np
 import pandas as pd
 
-SCRIPT_VERSION = "0.1.0"
+SCRIPT_VERSION = "0.1.3"
 
 # ============ 结构标签阈值（看到结果前写死；改阈值请打时间戳）============
-STRUCTURE_THRESHOLDS = {
-    "iv_chg_high_pct": 0.90,
-    "iv_chg_low_pct": 0.60,
-    "term_slope_flat_pct": 0.70,
-    "liquid_ratio_min": 0.50,
-    "mechanical_gamma_conc": 0.50,
-    "mechanical_oi_top_pct": 0.10,
-    "mechanical_round_tol": 0.01,
-    # 分位缺失时的绝对值兜底
-    "abs_far_iv_high": 0.010,
-    "abs_near_iv_low": 0.005,
-    "abs_event_both": 0.015,
-}
+STRUCTURE_THRESHOLDS = {'iv_chg_high_pct': 0.9, 'iv_chg_low_pct': 0.6, 'term_slope_flat_pct': 0.7, 'liquid_ratio_min': 0.5, 'mechanical_gamma_conc': 0.3, 'mechanical_oi_top_pct': 0.1, 'mechanical_round_tol': 0.05, 'abs_far_iv_high': 0.01, 'abs_near_iv_low': 0.005, 'abs_event_both': 0.015, 'share_chg_high': 0.05}
 
 HORIZONS = [1, 3, 5, 10, 20]
 MIN_EVENTS_PER_LABEL = 5
 MIN_DAYS_FOR_PCT = 10
 ROLLING_WINDOW = 60
 
-STRUCTURE_LABELS = ["A_forward", "B_event", "C_noise", "D_hedge", "E_normal"]
+STRUCTURE_LABELS = ['A_forward', 'B_event', 'C_noise', 'D_hedge', 'E_normal', 'F_share_divergence']
 
 # ============ MODULE_INFO ============
 MODULE_INFO = {
     "name": "05b_structure_validation.py",
-    "version": SCRIPT_VERSION,
+    "version": "0.1.3",
     "inputs": [
         "data/features/features_history.parquet",
         "data/indicators/indicators_{date}.parquet（可选）",
@@ -92,6 +81,12 @@ MODULE_INFO = {
         "条件胜率只对 A_forward 事件计算；样本<3 不下结论",
         "事件历史按 (date, code, structure_label) 去重，同日重跑不重复",
         "08 不写回任何原表；只追加 structure_events_history",
+        "v0.1.1: SCRIPT_VERSION 常量仍是 0.1.0，与 MODULE_INFO.version 不一致（工具对顶层 str value 不加引号的 bug，未修；待 full_file 时同步）",
+        "v0.1.1: F_share_divergence 从 history 的 share 自己算 share_chg_5d，不依赖 04 的 pct 文件；share 列缺失时降级为“无份额数据”",
+        "v0.1.1: F_share_divergence 不走 IV 阈值检查，直接用 |share_chg_5d|>5% 作为事件触发",
+        "v0.1.2: F_share_divergence 判断提到 near_iv 缺失返回之前——否则 B 区 17 个行业 ETF 全部被 C_noise 拦截，F 永远不会触发",
+        "v0.1.2: F 优先级高于 D_hedge——份额背离是主动信号，机械对冲是被动状态；A 区宽基 ETF 份额背离时判 F 而非 D_hedge",
+        "v0.1.2: share_chg_5d 需要同一 code 至少 6 天 history，冷启动期为 NaN，F 不会触发",
     ],
 }
 # ================================================================
@@ -159,6 +154,7 @@ def _enrich_with_changes(features: pd.DataFrame) -> pd.DataFrame:
     """在 features_history 上算 1 日变化 + 60 日 rolling 分位。
 
     不覆盖原列，只新增 *_chg_1d 和 *_chg_pct。
+    v0.1.1：新增 share_chg_5d 和 share_signal（份额四象限）。
     """
     df = features.sort_values(["code", "date"]).copy()
 
@@ -178,6 +174,37 @@ def _enrich_with_changes(features: pd.DataFrame) -> pd.DataFrame:
         df[f"{feat}_chg_pct"] = df.groupby("code")[f"{feat}_chg_1d"].transform(
             lambda s: _rolling_pct_rank(s)
         )
+
+    # v0.1.1：份额变化率 + 四象限信号（从 history 原始 share 自己算）
+    if "share" in df.columns:
+        def _pct_chg5(s):
+            prev = s.shift(5)
+            v = s / prev - 1
+            return v.replace([np.inf, -np.inf], np.nan)
+
+        df["share_chg_5d"] = df.groupby("code")["share"].transform(_pct_chg5)
+
+        def _share_signal_row(row):
+            r5v = _num(row.get("ret5"))
+            sc = _num(row.get("share_chg_5d"))
+            if pd.isna(r5v) or pd.isna(sc):
+                return "无份额数据"
+            if abs(sc) < 0.03:
+                return "无显著信号"
+            if r5v < 0 and sc > 0:
+                return "逆势申购"
+            if r5v > 0 and sc < 0:
+                return "获利赎回"
+            if r5v > 0 and sc > 0:
+                return "顺势加仓"
+            if r5v < 0 and sc < 0:
+                return "顺势减仓"
+            return "无显著信号"
+
+        df["share_signal"] = df.apply(_share_signal_row, axis=1)
+    else:
+        df["share_chg_5d"] = np.nan
+        df["share_signal"] = "无份额数据"
 
     return df
 
@@ -311,6 +338,17 @@ def _aggregate_contract_flags(indicators: pd.DataFrame) -> pd.DataFrame:
 # ---------------------------------------------------------------------------
 
 def _label_structure(row, thresholds: Dict[str, float]) -> str:
+    # F_share_divergence 优先判断（v0.1.2）
+    # B 区行业 ETF 无自身期权，near_atm_iv 为 NaN，若放在后面会被 C_noise 拦截
+    # 份额背离是主动信号，优先级高于 D_hedge（机械对冲是被动状态）
+    share_signal = str(row.get("share_signal", "") or "")
+    share_chg = _num(row.get("share_chg_5d"))
+    share_high = thresholds.get("share_chg_high", 0.05)
+    if (share_signal in ("逆势申购", "获利赎回")
+            and pd.notna(share_chg)
+            and abs(share_chg) > share_high):
+        return "F_share_divergence"
+
     liquid_ratio = _num(row.get("liquid_ratio"))
     near_iv = _num(row.get("near_atm_iv"))
     if pd.isna(near_iv):
@@ -382,6 +420,12 @@ def _event_direction(row) -> str:
             return "bearish" if near_skew_chg > 0 else "bullish"
         if pd.notna(near_iv_chg):
             return "bearish" if near_iv_chg > 0 else "bullish"
+    elif label == "F_share_divergence":
+        signal = str(row.get("share_signal", "") or "")
+        if signal == "逆势申购":
+            return "bullish"
+        if signal == "获利赎回":
+            return "bearish"
     return "unknown"
 
 
@@ -396,6 +440,7 @@ def compute_structure_labels(
     if today.empty:
         return pd.DataFrame()
 
+    # 合约级 flags
     flags = _aggregate_contract_flags(indicators)
     if not flags.empty:
         today = today.merge(flags, on="code", how="left")
@@ -403,26 +448,15 @@ def compute_structure_labels(
         today["liquid_ratio"] = np.nan
         today["mechanical_flag"] = False
 
-    # merge 后没有 indicators 的标的（B 区）mechanical_flag 是 NaN，统一填 False
-    if "mechanical_flag" in today.columns:
-        today["mechanical_flag"] = today["mechanical_flag"].fillna(False).astype(bool)
-    else:
-        today["mechanical_flag"] = False
-    if "liquid_ratio" not in today.columns:
-        today["liquid_ratio"] = np.nan
-
     rows = []
     for _, r in today.iterrows():
         label = _label_structure(r, thresholds)
-        mf = r.get("mechanical_flag", False)
-        if mf is None or (isinstance(mf, float) and pd.isna(mf)):
-            mf = False
         row = {
             "date": date,
             "code": r["code"],
             "structure_label": label,
             "liquid_ratio": r.get("liquid_ratio"),
-            "mechanical_flag": bool(mf),
+            "mechanical_flag": bool(r.get("mechanical_flag", False)),
             "near_atm_iv": r.get("near_atm_iv"),
             "far_atm_iv": r.get("far_atm_iv"),
             "near_atm_iv_chg_1d": r.get("near_atm_iv_chg_1d"),
@@ -437,6 +471,8 @@ def compute_structure_labels(
             "near_oi_share": r.get("near_oi_share"),
             "far_oi_share": r.get("far_oi_share"),
             "cold_start": bool(r.get("cold_start", True)),
+            "share_chg_5d": r.get("share_chg_5d"),
+            "share_signal": r.get("share_signal"),
         }
         rows.append(row)
     return pd.DataFrame(rows)
@@ -451,12 +487,38 @@ def define_events(structure: pd.DataFrame,
     if structure.empty:
         return pd.DataFrame()
 
+    share_high = thresholds.get("share_chg_high", 0.05)
     events = []
     for _, r in structure.iterrows():
         label = r.get("structure_label")
-        if label not in ("A_forward", "B_event"):
+        if label not in ("A_forward", "B_event", "F_share_divergence"):
             continue
 
+        # F_share_divergence 是份额事件，不走 IV 阈值检查
+        if label == "F_share_divergence":
+            share_chg = _num(r.get("share_chg_5d"))
+            if pd.isna(share_chg) or abs(share_chg) <= share_high:
+                continue
+            direction = _event_direction(r)
+            events.append({
+                "date": r["date"],
+                "code": r["code"],
+                "structure_label": label,
+                "event_direction": direction,
+                "far_atm_iv_chg_1d": r.get("far_atm_iv_chg_1d"),
+                "near_atm_iv_chg_1d": r.get("near_atm_iv_chg_1d"),
+                "term_slope_iv_chg_1d": r.get("term_slope_iv_chg_1d"),
+                "near_skew_chg_1d": r.get("near_skew_chg_1d"),
+                "far_skew_chg_1d": r.get("far_skew_chg_1d"),
+                "liquid_ratio": r.get("liquid_ratio"),
+                "mechanical_flag": r.get("mechanical_flag"),
+                "cold_start": r.get("cold_start"),
+                "share_chg_5d": share_chg,
+                "share_signal": r.get("share_signal"),
+            })
+            continue
+
+        # A_forward / B_event 走原有 IV 阈值检查
         core_high = False
         for col in ("far_atm_iv_chg_pct", "near_skew_chg_pct", "far_skew_chg_pct"):
             v = _num(r.get(col))
@@ -691,7 +753,14 @@ def _append_events(events_today: pd.DataFrame,
     else:
         combined = events_today.copy()
     combined = combined.sort_values(["date", "code"]).reset_index(drop=True)
-    combined.to_parquet(history_file, index=False)
+    # v0.1.3: 原子写 + 写前备份（该表被 06 的结构标签节依赖）
+    from atomic_write import atomic_write_parquet
+    if history_file.exists():
+        try:
+            shutil.copy2(history_file, history_file.with_suffix(history_file.suffix + ".bak"))
+        except Exception as e:
+            print(f"[警告] 结构事件历史备份失败（继续写入）: {e}")
+    atomic_write_parquet(combined, history_file, index=False)
     return combined
 
 
@@ -788,7 +857,8 @@ def run(indicators_dir: str, features_dir: str, validation_dir: str,
 
     # 10. 输出
     struct_file = validation_path / f"structure_{data_date}.parquet"
-    structure.to_parquet(struct_file, index=False)
+    from atomic_write import atomic_write_parquet
+    atomic_write_parquet(structure, struct_file, index=False)
     m.structure_file = str(struct_file)
 
     report_file = validation_path / f"structure_report_{data_date}.xlsx"

@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import logging
 import re
+import shutil
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -21,7 +22,7 @@ from typing import Dict, List, Optional
 import numpy as np
 import pandas as pd
 
-SCRIPT_VERSION = "0.3.3"
+SCRIPT_VERSION = "0.3.5"
 
 # ============ B区代理权重（硬编码，过渡版，未验证）============
 PROXY_WEIGHTS = {
@@ -44,29 +45,14 @@ PROXY_WEIGHTS = {
 DEFAULT_PROXY = {"510300": 1.0}
 NO_PROXY_CODES = {"518880"}  # 黄金：商品类，无权益代理
 
-SPOT_COL_ALIASES = {
-    "code":     ["代码", "交易代码", "code"],
-    "name":     ["名称", "name"],
-    "close":    ["现价", "收盘价", "close"],
-    "chg":      ["涨幅%", "涨幅", "涨跌幅%"],
-    "ret5":     ["5日涨幅%", "5日涨幅"],
-    "ret20":    ["20日涨幅%", "20日涨幅"],
-    "ret60":    ["60日涨幅%", "60日涨幅"],
-    "volratio": ["量比"],
-    "turnover": ["换手%", "换手率%"],
-    "mainnet":  ["主力净比%", "主力净比"],
-    "amount":   ["总金额", "成交额"],
-    "ma5dist":  ["距5日线%", "距5日线"],
-    "updays":   ["连涨天"],
-    "shape_s":  ["短期形态"], "shape_m": ["中期形态"], "shape_l": ["长期形态"],
-}
+SPOT_COL_ALIASES = {'code': ['代码', '交易代码', 'code'], 'name': ['名称', 'name'], 'close': ['现价', '收盘价', 'close'], 'chg': ['涨幅%', '涨幅', '涨跌幅%'], 'ret5': ['5日涨幅%', '5日涨幅'], 'ret20': ['20日涨幅%', '20日涨幅'], 'ret60': ['60日涨幅%', '60日涨幅'], 'volratio': ['量比'], 'turnover': ['换手%', '换手率%'], 'mainnet': ['主力净比%', '主力净比'], 'amount': ['总金额', '成交额'], 'ma5dist': ['距5日线%', '距5日线'], 'updays': ['连涨天'], 'share': ['份额', '总份额', '流通份额', '基金份额', '最新份额', '总股本(亿)', '总股本', 'share', 'shares'], 'shape_s': ['短期形态'], 'shape_m': ['中期形态'], 'shape_l': ['长期形态']}
 
 ENCODINGS = ["gbk", "gb18030", "utf-8-sig", "utf-8"]
 
 # ============ MODULE_INFO（update_map.py 读取，勿删）============
 MODULE_INFO = {
     "name": "03_spot_features.py",
-    "version": SCRIPT_VERSION,
+    "version": "0.3.5",
     "inputs": [
         "data/indicators/indicators_{date}.parquet",
         "data/indicators/iv_skew_{date}.parquet",
@@ -87,6 +73,7 @@ MODULE_INFO = {
         "A区背离(term_slope_*/divergence_pattern/verdict/far_data_quality)",
         "B区代理传导(proxy_*/PROXY_WEIGHTS硬编码)",
         "NO_PROXY_CODES含518880(黄金不适用)",
+        "v0.3.4: 现货池新增 share 列（份额），缺失时 NaN，不阻断",
     ],
     "known_pitfalls": [
         "PROXY_WEIGHTS是硬编码主观权重，报告必须标'未验证'",
@@ -94,10 +81,9 @@ MODULE_INFO = {
         "_classify_expiry_bucket按标的分别分near/mid/far，不能全局分",
         "B区代理依赖A区先算完",
         "term_slope_skew与near_skew均为小数口径，阈值0.01=1个IV点，不是1.0（2026-11-09修复）",
-        "v0.3.3: find_spot_file 之前永远返回第一个'现货'文件，不按日期过滤 → 11-09 日报用了 11-06 的现货价；已改为按 data_date 过滤，不一致报错",
-        "v0.3.2: SCRIPT_VERSION与MODULE_INFO['version']之前不一致（0.3.0 vs 0.3.1），已统一",
+        "v0.3.3: find_spot_file 按 data_date 过滤现货池，不一致报错",
         "v0.3.2: locate_indicators 指定date但文件不存在时返回None，禁止fallback最新文件",
-        "v0.3.2: features_history 新增 script_version / run_time 两列溯源",
+        "v0.3.4: 现货池份额列走 load_spot_pool 的 else 分支自动 _safe_float，无需改函数；share 原始值写进 features_history，变化率在 04 算",
     ],
 }
 # ================================================================
@@ -174,6 +160,9 @@ def load_spot_pool(path):
             out[target] = raw[col].astype(str)
         else:
             out[target] = raw[col].apply(_safe_float)
+        if target == "share":
+            # 指数（999xxx）的“总股本”是全市场股本，不是 ETF 份额，置 NaN
+            out.loc[out["code"].astype(str).str.startswith("999"), "share"] = np.nan
     if missing:
         raise ValueError(f"现货池缺关键列: {missing}")
     out = out[out["code"].str.len() == 6].copy()
@@ -596,8 +585,24 @@ def append_history(today, history_path):
     else:
         combined = today.copy()
     combined = combined.sort_values(["date", "code"]).reset_index(drop=True)
-    combined.to_parquet(history_path, index=False)
+    # v0.3.5: 主表原子写 + 写前备份。
+    # features_history.parquet 被 04/05/05b/06/07 全部依赖，
+    # 旧实现直接 to_parquet 覆盖：中途异常会留下半截文件，
+    # 且旧数据已被读入内存、磁盘上无副本可退。
+    _atomic_write_history(combined, history_path)
     return len(combined)
+
+
+def _atomic_write_history(df: pd.DataFrame, history_path: Path) -> None:
+    """原子写历史主表，并在覆盖前保留一份 .bak。"""
+    from atomic_write import atomic_write_parquet
+    if history_path.exists():
+        bak = history_path.with_suffix(history_path.suffix + ".bak")
+        try:
+            shutil.copy2(history_path, bak)
+        except Exception as e:
+            print(f"[警告] 历史主表备份失败（继续写入）: {e}")
+    atomic_write_parquet(df, history_path, index=False)
 
 
 def find_spot_file(raw_dir, explicit, data_date=None):

@@ -24,6 +24,16 @@
   "market": {
     "code": "510500"
   },
+  "pricing": {
+    "risk_free_rate": 0.0,
+    "dividend_yield": 0.0,
+    "_comment": "年化小数。0.0 表示零利率近似，与 v0.3.2 及以前数值一致；设为真实值后 GEX 会变化，需重跑历史对照"
+  },
+  "annualization": {
+    "trading_days": 252,
+    "calendar_days": 365,
+    "_comment": "HV 按交易日年化，BS 的 T 按日历日年化，两者均为年化波动率口径"
+  },
   "display": {
     "use_direction_v2": false,
     "term_style": "plain"

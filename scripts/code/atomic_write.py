@@ -7,6 +7,8 @@ Windows 上 os.replace 是原子的（同分区）。
 - safe_mkdir(path)
 - atomic_write_text(path, content, encoding="utf-8")
 - atomic_write_bytes(path, content)
+- atomic_write_parquet(df, path, **kwargs)   # 主表/历史表必须走这个
+- atomic_write_json(path, obj, **kwargs)     # manifest 等
 - atomic_replace(src, dst)
 """
 
@@ -67,6 +69,45 @@ def atomic_write_bytes(path: Union[str, Path], content: bytes) -> Path:
             except Exception:
                 pass
         raise
+
+
+def atomic_write_parquet(df, path: Union[str, Path], **kwargs) -> Path:
+    """原子写 parquet：先写同目录临时文件，成功后 os.replace。
+
+    为什么需要它：
+    features_history.parquet 等主表是每日全量重写，且被 04/05/05b/06/07
+    全部依赖。直接 df.to_parquet(target) 时若中途断电/异常，
+    目标文件会留下半截内容，整条下游链路一起损坏。
+
+    kwargs 透传给 DataFrame.to_parquet（如 index=False、engine=...）。
+    """
+    p = Path(path)
+    tmp = _temp_in_same_dir(p)
+    try:
+        df.to_parquet(tmp, **kwargs)
+        # 以读写模式打开才能 fsync（Windows 上只读句柄 fsync 报
+        # OSError: [Errno 9] Bad file descriptor）。
+        # to_parquet 已关闭文件，这里重新打开仅用于刷盘。
+        with open(tmp, "r+b") as f:
+            os.fsync(f.fileno())
+        os.replace(tmp, p)
+        return p
+    except Exception:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except Exception:
+                pass
+        raise
+
+
+def atomic_write_json(path: Union[str, Path], obj, **kwargs) -> Path:
+    """原子写 JSON（manifest 等）。默认 ensure_ascii=False, indent=2。"""
+    import json
+    kwargs.setdefault("ensure_ascii", False)
+    kwargs.setdefault("indent", 2)
+    kwargs.setdefault("default", str)
+    return atomic_write_text(path, json.dumps(obj, **kwargs))
 
 
 def atomic_replace(src: Union[str, Path], dst: Union[str, Path]) -> Path:

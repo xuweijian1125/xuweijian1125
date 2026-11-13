@@ -64,8 +64,6 @@ def _run_release(version: str, args: list[str]) -> int:
 
     env = os.environ.copy()
     env["OPTION_PROJECT_ROOT"] = str(PROJECT_ROOT)
-    env["PYTHONIOENCODING"] = "utf-8"
-    env["PYTHONUTF8"] = "1"
 
     print(f"[隔离层] 版本: {version}")
     print(f"[隔离层] 代码: releases/{version}/code/")

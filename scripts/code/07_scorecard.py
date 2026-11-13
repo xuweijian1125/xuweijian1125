@@ -6,7 +6,7 @@
 判断维度（先做4个核心）：
 1. direction_tag：偏强/偏弱，未来5日收益方向
 2. wall_state：钉区间/破PutWall/破CallWall，未来5日是否测试/跌破/维持
-3. gex_std 符号：正/负，未来5日已实现波动是否低于/高于过去20日中位数
+3. gex_std 符号：正/负，未来5日已实现波动（日收益口径）是否低于/高于过去20日日收益波动基准
 4. momentum_decay：正/负，未来5日收益是否与T日5日动量同向/反向
 
 输出：
@@ -30,14 +30,14 @@ from typing import Dict, List, Optional
 import numpy as np
 import pandas as pd
 
-SCRIPT_VERSION = "0.1.0"
+SCRIPT_VERSION = "0.1.2"
 
 HORIZON = 5
 VOL_LOOKBACK = 20
 # ============ MODULE_INFO（update_map.py 读取，勿删）============
 MODULE_INFO = {
     "name": "07_scorecard.py",
-    "version": SCRIPT_VERSION,
+    "version": "0.1.2",
     "inputs": ["data/features/features_history.parquet"],
     "outputs": [
         "data/scorecard/scorecard_{date}.xlsx",
@@ -45,13 +45,23 @@ MODULE_INFO = {
     ],
     "key_functions": [
         "prepare", "score_direction", "score_wall",
-        "score_gex", "score_momentum", "summarize",
+        "score_gex", "score_momentum", "score_share", "summarize",
     ],
     "known_pitfalls": [
         "需要至少6天数据(T+1到T+5验证)，不足只输出status占位",
         "命中率高≠能赚钱，只看方向不看赔率",
         "样本<20时命中率不可信",
         "HORIZON=5固定，VOL_LOOKBACK=20",
+        "v0.1.2: 修复 score_gex 量纲错配——旧版用「从固定T日起算的累计收益路径」std "
+        "对比「日收益率」std，两者与基准的错配幅度不同（实测旧/新≈0.86），"
+        "命中判定被扭曲；现统一为 T+1…T+H 日收益率 std，"
+        "与 prepare() 的 fwd_vol_{h}d 完全同口径（实测差 0）。"
+        "expected 标签由 vol_below/above_median 改为 vol_below/above_baseline"
+        "（比较对象是 20 日滚动标准差本身，不是中位数）",
+        "v0.1.2: SCRIPT_VERSION 与 MODULE_INFO.version 已统一为 0.1.2",
+        "v0.1.1: score_share 只评逆势申购/获利赎回；顺势加仓/减仓与 direction_tag 重叠，不重复评",
+        "v0.1.1: share_chg_5d 从 history 的 share 自己算，不依赖 04 的 pct 文件；share 列缺失时降级为“无份额数据”",
+        "v0.1.1: share_chg_5d 需要同一 code 至少 6 天 history，冷启动期为 NaN，score_share 输出 0 条",
     ],
 }
 # ================================================================
@@ -81,6 +91,40 @@ def prepare(df: pd.DataFrame) -> pd.DataFrame:
             df.at[idx[i], f"fwd_ret_{HORIZON}d"] = window[-1] / c[i] - 1
             rets = window / np.r_[c[i], window[:-1]] - 1
             df.at[idx[i], f"fwd_vol_{HORIZON}d"] = float(np.nanstd(rets))
+
+    # v0.1.1：份额变化率 + 四象限信号（从 history 原始 share 自己算）
+    if "share" in df.columns:
+        def _pct_chg5(s):
+            prev = s.shift(5)
+            v = s / prev - 1
+            return v.replace([np.inf, -np.inf], np.nan)
+
+        df["share_chg_5d"] = df.groupby("code")["share"].transform(_pct_chg5)
+
+        def _share_signal_row(row):
+            try:
+                r5v = float(row.get("ret5"))
+                sc = float(row.get("share_chg_5d"))
+            except Exception:
+                return "无份额数据"
+            if np.isnan(r5v) or np.isnan(sc):
+                return "无份额数据"
+            if abs(sc) < 0.03:
+                return "无显著信号"
+            if r5v < 0 and sc > 0:
+                return "逆势申购"
+            if r5v > 0 and sc < 0:
+                return "获利赎回"
+            if r5v > 0 and sc > 0:
+                return "顺势加仓"
+            if r5v < 0 and sc < 0:
+                return "顺势减仓"
+            return "无显著信号"
+
+        df["share_signal"] = df.apply(_share_signal_row, axis=1)
+    else:
+        df["share_chg_5d"] = np.nan
+        df["share_signal"] = "无份额数据"
 
     return df
 
@@ -163,22 +207,33 @@ def score_gex(df: pd.DataFrame) -> pd.DataFrame:
         close = _num(g, "close").values.astype(float)
         dates = g["date"].values
 
-        # 过去20日已实现波动
+        # 过去20日已实现波动（日收益率口径）
         ret = np.r_[np.nan, close[1:] / close[:-1] - 1]
         vol20 = pd.Series(ret).rolling(VOL_LOOKBACK, min_periods=10).std().values
 
         for i in range(VOL_LOOKBACK, len(g) - HORIZON):
             if pd.isna(gex[i]) or gex[i] == 0 or pd.isna(vol20[i]):
                 continue
-            window_ret = close[i + 1:i + HORIZON + 1] / close[i] - 1
-            if np.any(np.isnan(window_ret)):
+            # 口径对齐：vol20 是「日收益率」的滚动标准差，
+            # 因此待判量也必须是日收益率的标准差。
+            # 旧实现用 close[i+1:i+H+1]/close[i]-1（从固定 T 日起算的
+            # 累计收益路径）取 std：该序列以同一 close[i] 为分母、
+            # 彼此高度正相关，std 增长慢于 √H。实测（600~200000 样本）
+            # 旧口径 fwd_vol/vol20 中位数 0.78、新口径 0.85，
+            # 旧/新 ≈ 0.86，即旧口径偏小约 14%。
+            # 两者都系统性低于 1，但错配幅度不同 → 命中判定被扭曲。
+            # 现改为 T+1…T+H 的日收益率，与 prepare() 的 fwd_vol_{h}d 同口径。
+            window_close = close[i:i + HORIZON + 1]
+            if np.any(np.isnan(window_close)) or np.any(window_close[:-1] <= 0):
                 continue
+            window_ret = window_close[1:] / window_close[:-1] - 1
+            # ddof=0：与 prepare() 的 np.nanstd(rets) 保持完全同口径
             fwd_vol = float(np.nanstd(window_ret))
             if gex[i] > 0:
-                expected = "vol_below_median"
+                expected = "vol_below_baseline"
                 hit = fwd_vol < vol20[i]
             else:
-                expected = "vol_above_median"
+                expected = "vol_above_baseline"
                 hit = fwd_vol > vol20[i]
             rows.append({
                 "code": code, "date": dates[i],
@@ -213,6 +268,33 @@ def score_momentum(df: pd.DataFrame) -> pd.DataFrame:
                 "momentum_decay": md[i], "ret5": ret5[i], "fwd_ret": fwd[i],
                 "expected": expected, "hit": hit,
             })
+    return pd.DataFrame(rows)
+
+def score_share(df: pd.DataFrame) -> pd.DataFrame:
+    """份额四象限背离信号评分（v0.1.1）。
+
+    只评“逆势申购”和“获利赎回”两个背离信号：
+    - 逆势申购：价格跌但份额增 → 预期未来 5 日反弹（fwd_ret > 0）
+    - 获利赎回：价格涨但份额减 → 预期未来 5 日回落（fwd_ret < 0）
+    顺势加仓/减仓与 direction_tag 重叠，不重复评。
+    """
+    rows = []
+    for _, r in df.iterrows():
+        signal = r.get("share_signal", "")
+        fwd = r.get(f"fwd_ret_{HORIZON}d", np.nan)
+        if pd.isna(fwd) or signal not in ("逆势申购", "获利赎回"):
+            continue
+        if signal == "逆势申购":
+            expected = "up"
+            hit = fwd > 0
+        else:  # 获利赎回
+            expected = "down"
+            hit = fwd < 0
+        rows.append({
+            "code": r["code"], "date": r["date"], "share_signal": signal,
+            "share_chg_5d": r.get("share_chg_5d"),
+            "expected": expected, "fwd_ret": fwd, "hit": hit,
+        })
     return pd.DataFrame(rows)
 
 
@@ -256,33 +338,39 @@ def run(features_dir: str, output_dir: str, data_date: str) -> int:
 
     df = prepare(df)
 
-    print("\n[1/4] 评分 direction_tag ...")
+    print("\n[1/5] 评分 direction_tag ...")
     d_dir = score_direction(df)
     print(f"  完成，{len(d_dir)} 条")
 
-    print("[2/4] 评分 wall_state ...")
+    print("[2/5] 评分 wall_state ...")
     d_wall = score_wall(df)
     print(f"  完成，{len(d_wall)} 条")
 
-    print("[3/4] 评分 gex_std 符号 ...")
+    print("[3/5] 评分 gex_std 符号 ...")
     d_gex = score_gex(df)
     print(f"  完成，{len(d_gex)} 条")
 
-    print("[4/4] 评分 momentum_decay ...")
+    print("[4/5] 评分 momentum_decay ...")
     d_mom = score_momentum(df)
     print(f"  完成，{len(d_mom)} 条")
+
+    print("[5/5] 评分 share_divergence ...")
+    d_share = score_share(df)
+    print(f"  完成，{len(d_share)} 条")
 
     summary_rows = [
         summarize(d_dir, "direction_tag"),
         summarize(d_wall, "wall_state"),
         summarize(d_gex, "gex_std_sign"),
         summarize(d_mom, "momentum_decay"),
+        summarize(d_share, "share_divergence"),
     ]
     summary = pd.DataFrame(summary_rows)
 
     by_code = []
     for dim_name, d in [("direction_tag", d_dir), ("wall_state", d_wall),
-                         ("gex_std_sign", d_gex), ("momentum_decay", d_mom)]:
+                         ("gex_std_sign", d_gex), ("momentum_decay", d_mom),
+                         ("share_divergence", d_share)]:
         if d.empty:
             continue
         g = d[d["hit"].notna()].groupby("code").agg(
@@ -297,7 +385,8 @@ def run(features_dir: str, output_dir: str, data_date: str) -> int:
     # 累计：按日期
     cumulative_rows = []
     for dim_name, d in [("direction_tag", d_dir), ("wall_state", d_wall),
-                         ("gex_std_sign", d_gex), ("momentum_decay", d_mom)]:
+                         ("gex_std_sign", d_gex), ("momentum_decay", d_mom),
+                         ("share_divergence", d_share)]:
         if d.empty:
             continue
         v = d[d["hit"].notna()].copy()
@@ -331,6 +420,8 @@ def run(features_dir: str, output_dir: str, data_date: str) -> int:
             d_gex.to_excel(writer, sheet_name="detail_gex", index=False)
         if not d_mom.empty:
             d_mom.to_excel(writer, sheet_name="detail_momentum", index=False)
+        if not d_share.empty:
+            d_share.to_excel(writer, sheet_name="detail_share", index=False)
 
     print(f"\n[OK] 评分表 -> {out_file}")
 
@@ -366,6 +457,7 @@ def run(features_dir: str, output_dir: str, data_date: str) -> int:
     md.append("- 命中率显著高于 50% 的维度：说明该判断有持续价值，可以重点看。")
     md.append("- 命中率接近 50% 的维度：说明该判断接近抛硬币，只当描述，不当信号。")
     md.append("- 命中率显著低于 50% 的维度：说明该判断可能反向，或规则定义有问题。")
+    md.append("- share_divergence 只评逆势申购/获利赎回；顺势加仓/减仓与 direction_tag 重叠，不重复评。")
     md.append("- 样本 < 20 时，命中率不可信，只看趋势，不下结论。")
 
     md_file = out_path / f"scorecard_summary_{data_date}.md"

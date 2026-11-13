@@ -52,7 +52,7 @@ import pandas as pd
 # 常量与默认配置
 # ---------------------------------------------------------------------------
 
-SCRIPT_VERSION = "0.2.3"
+SCRIPT_VERSION = "0.2.4"
 
 # 主动剔除（流动性不足，缺现货价不算异常）
 EXPECTED_EXCLUDE = {"588080", "159919", "159922", "159901"}
@@ -721,7 +721,9 @@ def run_validation(
     if all_dfs and not result.blocked:
         out_df = pd.concat(all_dfs, ignore_index=True)
         out_file = report_path / f"validated_{result.data_date}.parquet"
-        out_df.to_parquet(out_file, index=False)
+        # v0.2.4: 原子写，避免中断留下半截 parquet 打断 02 及下游
+        from atomic_write import atomic_write_parquet
+        atomic_write_parquet(out_df, out_file, index=False)
     elif result.blocked:
         result.add_error("校验未通过，阻断进入 02_compute_indicators.py")
 

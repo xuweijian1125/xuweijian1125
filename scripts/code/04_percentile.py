@@ -23,14 +23,9 @@ from typing import List
 import numpy as np
 import pandas as pd
 
-SCRIPT_VERSION = "0.2.0"
+SCRIPT_VERSION = "0.2.2"
 
-PCT_FEATURES = [
-    "atm_iv", "hv", "iv_hv_ratio", "pcr_oi", "gex_std",
-    "dist_put_pct", "dist_call_pct", "skew_near", "term_near_far",
-    "chg", "ret5", "ret20", "ret60",
-    "volratio", "turnover", "mainnet", "ma5dist", "amount",
-]
+PCT_FEATURES = ['atm_iv', 'hv', 'iv_hv_ratio', 'pcr_oi', 'gex_std', 'dist_put_pct', 'dist_call_pct', 'skew_near', 'term_near_far', 'chg', 'ret5', 'ret20', 'ret60', 'volratio', 'turnover', 'mainnet', 'ma5dist', 'amount', 'share_chg_5d']
 
 WINDOWS = [60, 120, 252]
 MAIN_WINDOW = 252
@@ -38,7 +33,7 @@ MIN_SAMPLE = 60
 # ============ MODULE_INFO（update_map.py 读取，勿删）============
 MODULE_INFO = {
     "name": "04_percentile.py",
-    "version": SCRIPT_VERSION,
+    "version": "0.2.2",
     "inputs": ["data/features/features_history.parquet"],
     "outputs": ["data/features/features_pct_{date}.parquet"],
     "key_functions": ["compute_for_code", "compute_derived", "_pct_of"],
@@ -46,6 +41,8 @@ MODULE_INFO = {
         "首日所有变化率全NaN是正常，第2天volratio_trend有值，第6天diff(5)有值",
         "分位窗口252，另有60/120辅助，MIN_SAMPLE=60标cold_start",
         "_pct_of要求至少10个有效值才返回，否则NaN",
+        "v0.2.1: share_chg_5d 进 PCT_FEATURES；share_signal 四象限阈值 |share_chg_5d|<3% 记噪声",
+        "v0.2.1: share 原始值来自 03，04 只算变化率和信号，不回写 features_history",
     ],
 }
 # ================================================================
@@ -66,6 +63,7 @@ def _num(g: pd.DataFrame, col: str) -> pd.Series:
 def compute_derived(g: pd.DataFrame) -> pd.DataFrame:
     """变化率/持续性字段。需要按 date 升序。
     第一天所有结果都是 NaN，这是正确行为。
+    v0.2.1：新增份额变化率（1/5/20日）+ 份额四象限信号。
     """
     g = g.sort_values("date").reset_index(drop=True)
     out = g.copy()
@@ -101,6 +99,38 @@ def compute_derived(g: pd.DataFrame) -> pd.DataFrame:
     out["near_wall_flag"] = flag
     out["wall_test_count_5d"] = flag.rolling(5, min_periods=1).sum().astype(int)
     out["wall_test_count_20d"] = flag.rolling(20, min_periods=1).sum().astype(int)
+
+    # 6) 份额变化率（v0.2.1）
+    def _pct_chg(s, n):
+        prev = s.shift(n)
+        v = s / prev - 1
+        return v.replace([np.inf, -np.inf], np.nan)
+
+    share = _num(g, "share")
+    out["share_chg_1d"] = _pct_chg(share, 1)
+    out["share_chg_5d"] = _pct_chg(share, 5)
+    out["share_chg_20d"] = _pct_chg(share, 20)
+
+    # 7) 份额四象限信号（v0.2.1）
+    # 价格用 ret5，份额用 share_chg_5d；|share_chg_5d|<3% 记噪声
+    def _share_signal(row):
+        r5v = row.get("ret5")
+        sc = row.get("share_chg_5d")
+        if pd.isna(r5v) or pd.isna(sc):
+            return "无份额数据"
+        if abs(sc) < 0.03:
+            return "无显著信号"
+        if r5v < 0 and sc > 0:
+            return "逆势申购"
+        if r5v > 0 and sc < 0:
+            return "获利赎回"
+        if r5v > 0 and sc > 0:
+            return "顺势加仓"
+        if r5v < 0 and sc < 0:
+            return "顺势减仓"
+        return "无显著信号"
+
+    out["share_signal"] = out.apply(_share_signal, axis=1)
 
     return out
 
@@ -162,7 +192,9 @@ def run(features_dir: str, data_date: str) -> int:
         print(f"[OK] {data_date} 当天 {len(today)} 行")
 
     out_file = feat_path / f"features_pct_{data_date}.parquet"
-    out.to_parquet(out_file, index=False)
+    # v0.2.2: 原子写
+    from atomic_write import atomic_write_parquet
+    atomic_write_parquet(out, out_file, index=False)
     print(f"[OK] 分位+变化率表 -> {out_file}")
 
     if not today.empty:

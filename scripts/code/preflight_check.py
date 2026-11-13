@@ -91,6 +91,25 @@ def _load_module_info(script_path: Path) -> dict:
         return {}
 
 
+def _load_script_version(script_path: Path) -> str:
+    """静态读取顶层 SCRIPT_VERSION 常量（AST，不执行脚本）。
+
+    刻意不用 exec：预检只需读一个字符串常量，
+    执行整个模块会触发副作用（如 02 的配置加载）。
+    """
+    try:
+        tree = ast.parse(script_path.read_text(encoding="utf-8"))
+    except Exception:
+        return ""
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for tgt in node.targets:
+                if isinstance(tgt, ast.Name) and tgt.id == "SCRIPT_VERSION":
+                    if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+                        return node.value.value
+    return ""
+
+
 def main() -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
@@ -195,10 +214,26 @@ def main() -> int:
 
         tgt_ver = info.get("version", "")
         if tgt_ver == base_ver:
-            warnings.append(f"{script_name}: 版本号未变（{tgt_ver}）")
-            lines.append(f"- ⚠️ `{script_name}`: 版本号未变（{tgt_ver}）")
+            # v0.1.1: 由警告升级为错误。
+            # 历史上「03 版本号未变(0.3.4)」只报警告仍被放行发布，
+            # 导致文档版本与代码版本漂移。改动了文件就必须递增版本号。
+            errors.append(f"{script_name}: 版本号未递增（仍为 {tgt_ver}），改动了文件必须递增 MODULE_INFO.version")
+            lines.append(f"- ❌ `{script_name}`: 版本号未递增（仍为 {tgt_ver}）")
         elif tgt_ver:
             lines.append(f"- ✅ `{script_name}`: {base_ver} -> {tgt_ver}")
+
+        # v0.1.1: SCRIPT_VERSION 常量与 MODULE_INFO.version 必须一致，
+        # 否则 update_map / init_releases 读到的版本与实际不符。
+        const_ver = _load_script_version(target_script)
+        if const_ver and tgt_ver and const_ver != tgt_ver:
+            errors.append(
+                f"{script_name}: SCRIPT_VERSION({const_ver}) 与 "
+                f"MODULE_INFO.version({tgt_ver}) 不一致"
+            )
+            lines.append(
+                f"- ❌ `{script_name}`: SCRIPT_VERSION({const_ver}) ≠ "
+                f"MODULE_INFO.version({tgt_ver})"
+            )
     lines.append("")
 
     # 4. 结论

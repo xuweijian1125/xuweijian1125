@@ -25,17 +25,53 @@ from typing import Any, Dict, List, Optional
 import numpy as np
 import pandas as pd
 
-SCRIPT_VERSION = "0.3.2"
+SCRIPT_VERSION = "0.3.4"
 TRADING_DAYS_PER_YEAR = 252
 CALENDAR_DAYS_PER_YEAR = 365
 MIN_HV_WINDOW = 20
 MIN_CONTRACTS_FOR_SKEW = 5
 IV_MIN, IV_MAX = 0.0, 3.0
 GEX_HALFLIFE_DAYS = 10.0
+# Black-Scholes 漂移项参数（年化，小数）。
+# 默认 0.0 = 保持 v0.3.2 及以前的「零利率近似」，数值向后兼容；
+# 需要真实口径时在 config/settings.json 的 pricing 段设置。
+RISK_FREE_RATE = 0.0
+DIVIDEND_YIELD = 0.0
 OPTION_TYPE_MAP = {
     "C": "CALL", "CALL": "CALL", "P": "PUT", "PUT": "PUT",
     "认购": "CALL", "认沽": "PUT",
 }
+
+
+def _load_pricing_params() -> None:
+    """从配置读取利率/分红率/年化基准；读不到就保持模块默认值。
+
+    刻意不抛异常：update_map.py 会 exec 本模块顶层，
+    配置缺失不应导致架构文档生成失败。
+    """
+    global RISK_FREE_RATE, DIVIDEND_YIELD
+    global TRADING_DAYS_PER_YEAR, CALENDAR_DAYS_PER_YEAR, GEX_HALFLIFE_DAYS
+    try:
+        # 显式把本脚本所在目录加入搜索路径：
+        # common 包与脚本同级，不应依赖调用方的 cwd。
+        _here = str(Path(__file__).resolve().parent)
+        if _here not in sys.path:
+            sys.path.insert(0, _here)
+        from common.config import load_settings
+        s = load_settings()
+        pricing = s.get("pricing", {}) or {}
+        RISK_FREE_RATE = float(pricing.get("risk_free_rate", RISK_FREE_RATE))
+        DIVIDEND_YIELD = float(pricing.get("dividend_yield", DIVIDEND_YIELD))
+        ann = s.get("annualization", {}) or {}
+        TRADING_DAYS_PER_YEAR = int(ann.get("trading_days", TRADING_DAYS_PER_YEAR))
+        CALENDAR_DAYS_PER_YEAR = int(ann.get("calendar_days", CALENDAR_DAYS_PER_YEAR))
+        th = s.get("thresholds", {}) or {}
+        GEX_HALFLIFE_DAYS = float(th.get("gex_halflife_days", GEX_HALFLIFE_DAYS))
+    except Exception as e:
+        print(f"[警告] 02 读取定价参数失败，沿用模块默认值: {e}")
+
+
+_load_pricing_params()
 
 # ============ MODULE_INFO（update_map.py 读取，勿删）============
 MODULE_INFO = {
@@ -61,6 +97,13 @@ MODULE_INFO = {
         "_compute_iv_term_structure必须处理空moneyness，idxmin对空序列崩溃",
         "pandas 3.0的groupby().agg()对str dtype更严格，聚合前列转数值",
         "v0.3.2: _locate_input 指定 --date 但文件不存在时返回 None，禁止 fallback 到最新文件",
+        "v0.3.3: 补全 BS d1 的 (r-q)T 漂移项与 gamma 的 e^{-qT} 因子；"
+        "旧版等价于强制 r=q=0，对远月/深实值合约有系统性偏差。"
+        "默认 r=q=0 数值向后兼容，真实口径在 settings.json 的 pricing 段设置",
+        "v0.3.3: 年化口径澄清——HV 用交易日√252、BS 的 T 用日历日/365，"
+        "两者各自正确且产出均为年化波动率，03 的 iv_hv_ratio 相除同量纲，非缺陷",
+        "v0.3.3: 定价参数经 _load_pricing_params() 从配置读取；"
+        "该函数刻意吞异常，因 update_map.py 会 exec 本模块顶层",
     ],
 }
 # ================================================================
@@ -122,12 +165,18 @@ def _normalize_iv(series):
 
 
 def _compute_hv(close_series, window=MIN_HV_WINDOW):
+    # 历史波动：按交易日年化（√252），业界惯例。
+    # 与下方 DTE 的日历日/365 是两套各自正确的惯例：
+    #   - HV 的输入是「每个交易日一个收益」，故用交易日数年化；
+    #   - DTE 是期权存续的自然日长度，BS 的 T 必须用日历日/365。
+    # 两者产出的都是「年化波动率」，因此 03 的 iv_hv_ratio 相除是同量纲的。
     log_ret = np.log(close_series / close_series.shift(1))
     vol = log_ret.rolling(window=window, min_periods=max(1, window - 2)).std()
     return vol * np.sqrt(TRADING_DAYS_PER_YEAR)
 
 
 def _compute_dte(expire_date, valuation_date):
+    # BS 的 T 用日历日/365（含周末与节假日），这是期权定价标准口径。
     delta = (expire_date - valuation_date).days
     return max(delta / CALENDAR_DAYS_PER_YEAR, 1e-6)
 
@@ -170,15 +219,22 @@ def _compute_gex(df):
 
     valid = (spot > 0) & (iv > 0) & (dte > 0) & (strike > 0)
     d1 = pd.Series(np.nan, index=df.index)
+    # 完整 Black-Scholes d1：
+    #   d1 = [ln(S/K) + (r - q + σ²/2)·T] / (σ·√T)
+    # v0.3.2 及以前缺 (r - q)·T 项（等价于强制 r=q=0），
+    # 对远月与深实值合约的 gamma/GEX 有系统性偏差。
+    # 现补全该项；默认 r=q=0 时数值与旧版完全一致。
+    drift = (RISK_FREE_RATE - DIVIDEND_YIELD + 0.5 * iv.loc[valid] ** 2) * dte.loc[valid]
     d1.loc[valid] = (
-        np.log(spot.loc[valid] / strike.loc[valid])
-        + 0.5 * iv.loc[valid] ** 2 * dte.loc[valid]
+        np.log(spot.loc[valid] / strike.loc[valid]) + drift
     ) / (iv.loc[valid] * np.sqrt(dte.loc[valid]))
 
     gamma = pd.Series(0.0, index=df.index)
-    gamma.loc[valid] = norm.pdf(d1.loc[valid]) / (
-        spot.loc[valid] * iv.loc[valid] * np.sqrt(dte.loc[valid])
-    )
+    # 含分红时的 gamma：e^{-qT}·φ(d1) / (S·σ·√T)
+    # q=0 时退化为旧版 φ(d1)/(S·σ·√T)
+    gamma.loc[valid] = (
+        np.exp(-DIVIDEND_YIELD * dte.loc[valid]) * norm.pdf(d1.loc[valid])
+    ) / (spot.loc[valid] * iv.loc[valid] * np.sqrt(dte.loc[valid]))
     df["gamma_proxy"] = gamma
 
     raw = gamma * oi * mult * spot ** 2
@@ -452,23 +508,25 @@ def run_compute(validated_dir, output_dir, data_date_str=None, hv_window=MIN_HV_
             lambda x: x.isoformat() if hasattr(x, "isoformat") else str(x)
         )
 
+    # v0.3.4: 全部产物走原子写，避免中断留下半截 parquet
+    from atomic_write import atomic_write_parquet, atomic_write_json
+
     out_file = odir / f"indicators_{m.data_date}.parquet"
-    out_df.to_parquet(out_file, index=False)
+    atomic_write_parquet(out_df, out_file, index=False)
     m.output_file = str(out_file)
     m.output_rows = len(out_df)
     m.underlying_codes = sorted(df["underlying_code"].dropna().unique().tolist())
     m.columns = list(out_df.columns)
 
     surface_file = odir / f"surface_{m.data_date}.parquet"
-    surface.to_parquet(surface_file, index=False)
+    atomic_write_parquet(surface, surface_file, index=False)
     m.surface_file = str(surface_file)
 
-    walls.to_parquet(odir / f"walls_{m.data_date}.parquet", index=False)
-    skew.to_parquet(odir / f"iv_skew_{m.data_date}.parquet", index=False)
-    ts.to_parquet(odir / f"iv_term_structure_{m.data_date}.parquet", index=False)
+    atomic_write_parquet(walls, odir / f"walls_{m.data_date}.parquet", index=False)
+    atomic_write_parquet(skew, odir / f"iv_skew_{m.data_date}.parquet", index=False)
+    atomic_write_parquet(ts, odir / f"iv_term_structure_{m.data_date}.parquet", index=False)
 
-    with open(odir / f"indicators_manifest_{m.data_date}.json", "w", encoding="utf-8") as f:
-        json.dump(asdict(m), f, ensure_ascii=False, indent=2, default=str)
+    atomic_write_json(odir / f"indicators_manifest_{m.data_date}.json", asdict(m))
 
     return m
 

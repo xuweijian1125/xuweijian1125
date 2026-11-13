@@ -39,6 +39,8 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
         "direction_missing_max": 2,
     },
     "market": {"code": "510500"},
+    "pricing": {"risk_free_rate": 0.0, "dividend_yield": 0.0},
+    "annualization": {"trading_days": 252, "calendar_days": 365},
     "display": {"use_direction_v2": False, "term_style": "weather"},
     "scorecard": {"use_gex_std_v2": False},
     "expected_exclude": ["588080", "159919", "159922", "159901"],
