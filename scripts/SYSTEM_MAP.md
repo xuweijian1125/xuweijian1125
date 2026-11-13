@@ -374,26 +374,25 @@
 <!-- AUTO_START：以下由 update_map.py 自动生成，勿手动修改 -->
 
 
-_自动生成时间：2026-11-12 11:05:50_
+_自动生成时间：2026-11-13 21:39:15_
 
 ### 模块清单
 
 | 脚本 | 版本 | 输入 | 输出 |
 |---|---|---|---|
-| 00_validate.py | 0.2.3 | data/raw/*.xls（上海期权/深圳期权/现货观察池） | data/validated/validated_{date}.parquet, data/validated/validation_{date}.json |
-| 02_compute_indicators.py | 0.3.2 | data/validated/validated_{date}.parquet | data/indicators/indicators_{date}.parquet, data/indicators/surface_{date}.parquet, data/indicators/walls_{date}.parquet, data/indicators/iv_skew_{date}.parquet, data/indicators/iv_term_structure_{date}.parquet |
-| 03_spot_features.py | 0.3.3 | data/indicators/indicators_{date}.parquet, data/indicators/iv_skew_{date}.parquet, data/indicators/iv_term_structure_{date}.parquet, data/raw/现货观察池*.xls | data/features/features_today_{date}.parquet, data/features/features_history.parquet |
-| 04_percentile.py | 0.2.0 | data/features/features_history.parquet | data/features/features_pct_{date}.parquet |
-| 05_validate_leadlag.py | 0.1.0 | data/features/features_history.parquet | data/validation/leadlag_report_{date}.xlsx |
-| 06_report.py | 0.4.10 | data/features/features_pct_{date}.parquet, data/features/features_today_{date}.parquet | reports/daily_report_{date}.md（完整版归档）, 最新日报.md（完整版，根目录，每次覆盖，有日期守卫） |
-| 07_scorecard.py | 0.1.0 | data/features/features_history.parquet | data/scorecard/scorecard_{date}.xlsx, data/scorecard/scorecard_summary_{date}.md |
-| 08_structure_validation.py | 0.1.0 | data/features/features_history.parquet, data/indicators/indicators_{date}.parquet（可选） | data/validation/structure_{date}.parquet, data/validation/structure_events_history.parquet, data/validation/structure_report_{date}.xlsx, data/validation/structure_summary_{date}.md |
+| 00_validate.py | 0.2.4 | data/raw/*.xls（上海期权/深圳期权/现货观察池） | data/validated/validated_{date}.parquet, data/validated/validation_{date}.json |
+| 02_compute_indicators.py | 0.3.4 | data/validated/validated_{date}.parquet | data/indicators/indicators_{date}.parquet, data/indicators/surface_{date}.parquet, data/indicators/walls_{date}.parquet, data/indicators/iv_skew_{date}.parquet, data/indicators/iv_term_structure_{date}.parquet |
+| 03_spot_features.py | 0.3.5 | data/indicators/indicators_{date}.parquet, data/indicators/iv_skew_{date}.parquet, data/indicators/iv_term_structure_{date}.parquet, data/raw/现货观察池*.xls | data/features/features_today_{date}.parquet, data/features/features_history.parquet |
+| 04_percentile.py | 0.2.3 | data/features/features_history.parquet | data/features/features_pct_{date}.parquet |
+| 05_validate_leadlag.py | 0.1.1 | data/features/features_history.parquet | data/validation/leadlag_report_{date}.xlsx |
+| 06_report.py | 0.4.14 | data/features/features_pct_{date}.parquet, data/features/features_today_{date}.parquet | reports/daily_report_{date}.md（完整版归档）, 最新日报.md（完整版，根目录，每次覆盖，有日期守卫） |
+| 07_scorecard.py | 0.1.2 | data/features/features_history.parquet | data/scorecard/scorecard_{date}.xlsx, data/scorecard/scorecard_summary_{date}.md |
 
 ### 锚点清单（替换时逐条对照）
 
 **06_report.py**
-- A区：近忧（近月）, 远虑（远月）, 伏笔（背离）, 天气解读, 当前天气, 近忧, 远虑, 伏笔
-- B区：当前天气, 持续性, 代理传导
+- A区：资金, 近忧（近月）, 远虑（远月）, 伏笔（背离）, 天气解读, 当前天气, 近忧, 远虑, 伏笔, 资金
+- B区：当前天气, 持续性, 资金, 代理传导
 - 全局：免责声明, 背离模式说明
 
 ### 保留功能清单
@@ -403,13 +402,15 @@ _自动生成时间：2026-11-12 11:05:50_
 - [ ] A区背离(term_slope_*/divergence_pattern/verdict/far_data_quality)
 - [ ] B区代理传导(proxy_*/PROXY_WEIGHTS硬编码)
 - [ ] NO_PROXY_CODES含518880(黄金不适用)
+- [ ] v0.3.4: 现货池新增 share 列（份额），缺失时 NaN，不阻断
 
 **06_report.py**
 - [ ] A区近忧/远虑/伏笔三节
-- [ ] B区天气解读（当前天气+持续性）
+- [ ] B区天气解读（当前天气+持续性+资金）
 - [ ] B区代理传导（未验证标记）
 - [ ] A区六层天气解读
 - [ ] 日报归档到 reports/，根目录保留最新日报.md
+- [ ] v0.4.14: A/B 区各加“资金”行，天气解读加“资金”键
 
 ### 关键函数清单
 
@@ -419,8 +420,7 @@ _自动生成时间：2026-11-12 11:05:50_
 - **04_percentile.py**：compute_for_code, compute_derived, _pct_of
 - **05_validate_leadlag.py**：build_targets, group_test, regression_test, event_study, walk_forward, sample_size_check
 - **06_report.py**：weather_commentary, build_a_section, build_b_section, run, _get_direction_tag, _map_sky, _map_wind, _compose_term, interpret_row
-- **07_scorecard.py**：prepare, score_direction, score_wall, score_gex, score_momentum, summarize
-- **08_structure_validation.py**：compute_structure_labels, define_events, compute_lead_time, stratified_event_study, conditional_hit_rate, baseline_compare
+- **07_scorecard.py**：prepare, score_direction, score_wall, score_gex, score_momentum, score_share, summarize
 
 ### 坑清单（镜像，真坑在人工区）
 
@@ -441,6 +441,9 @@ _自动生成时间：2026-11-12 11:05:50_
 - _compute_iv_term_structure必须处理空moneyness，idxmin对空序列崩溃
 - pandas 3.0的groupby().agg()对str dtype更严格，聚合前列转数值
 - v0.3.2: _locate_input 指定 --date 但文件不存在时返回 None，禁止 fallback 到最新文件
+- v0.3.3: 补全 BS d1 的 (r-q)T 漂移项与 gamma 的 e^{-qT} 因子；旧版等价于强制 r=q=0，对远月/深实值合约有系统性偏差。默认 r=q=0 数值向后兼容，真实口径在 settings.json 的 pricing 段设置
+- v0.3.3: 年化口径澄清——HV 用交易日√252、BS 的 T 用日历日/365，两者各自正确且产出均为年化波动率，03 的 iv_hv_ratio 相除同量纲，非缺陷
+- v0.3.3: 定价参数经 _load_pricing_params() 从配置读取；该函数刻意吞异常，因 update_map.py 会 exec 本模块顶层
 
 **03_spot_features.py**
 - PROXY_WEIGHTS是硬编码主观权重，报告必须标'未验证'
@@ -448,15 +451,16 @@ _自动生成时间：2026-11-12 11:05:50_
 - _classify_expiry_bucket按标的分别分near/mid/far，不能全局分
 - B区代理依赖A区先算完
 - term_slope_skew与near_skew均为小数口径，阈值0.01=1个IV点，不是1.0（2026-11-09修复）
-- v0.3.3: find_spot_file 之前永远返回第一个'现货'文件，不按日期过滤 → 11-09 日报用了 11-06 的现货价；已改为按 data_date 过滤，不一致报错
-- v0.3.2: SCRIPT_VERSION与MODULE_INFO['version']之前不一致（0.3.0 vs 0.3.1），已统一
+- v0.3.3: find_spot_file 按 data_date 过滤现货池，不一致报错
 - v0.3.2: locate_indicators 指定date但文件不存在时返回None，禁止fallback最新文件
-- v0.3.2: features_history 新增 script_version / run_time 两列溯源
+- v0.3.4: 现货池份额列走 load_spot_pool 的 else 分支自动 _safe_float，无需改函数；share 原始值写进 features_history，变化率在 04 算
 
 **04_percentile.py**
 - 首日所有变化率全NaN是正常，第2天volratio_trend有值，第6天diff(5)有值
 - 分位窗口252，另有60/120辅助，MIN_SAMPLE=60标cold_start
 - _pct_of要求至少10个有效值才返回，否则NaN
+- v0.2.1: share_chg_5d 进 PCT_FEATURES；share_signal 四象限阈值 |share_chg_5d|<3% 记噪声
+- v0.2.1: share 原始值来自 03，04 只算变化率和信号，不回写 features_history
 
 **05_validate_leadlag.py**
 - 样本<60天友好跳过，退出码0，不阻断
@@ -476,24 +480,18 @@ _自动生成时间：2026-11-12 11:05:50_
 - v0.4.8: interpret_row 负责组合含义
 - v0.4.9: interpret_row 每个状态词后加“含义/该关注”，不是定义
 - v0.4.10: 最新日报.md 直接写完整版；一句话结论移到每个标的末尾（天气解读之后）；build_brief_section 不再调用
+- v0.4.14: share_signal/share_chg_5d 来自 04 的 pct 文件；fallback 读 features_today 时两列为空，份额行显示“无份额数据”，不阻断
 
 **07_scorecard.py**
 - 需要至少6天数据(T+1到T+5验证)，不足只输出status占位
 - 命中率高≠能赚钱，只看方向不看赔率
 - 样本<20时命中率不可信
 - HORIZON=5固定，VOL_LOOKBACK=20
-
-**08_structure_validation.py**
-- 08 完全独立，00-07 零改动；只读 features_history 和 indicators
-- indicators parquet 缺失时降级为粗粒度标签（无 liquid/mechanical）
-- 结构标签阈值写死；看到 60 天结果前不得修改；修改必须打时间戳
-- date 字段在 features_history 里是字符串，08 内部统一字符串比较
-- far_oi_chg_1d 用 groupby diff 计算，features_history 里没有现成字段
-- 分位缺失时用绝对值兜底，但报告里必须标 cold_start_fallback=True
-- A_forward 方向由 skew_chg 符号决定；B_event 方向由 near_skew_chg 符号决定
-- 条件胜率只对 A_forward 事件计算；样本<3 不下结论
-- 事件历史按 (date, code, structure_label) 去重，同日重跑不重复
-- 08 不写回任何原表；只追加 structure_events_history
+- v0.1.2: 修复 score_gex 量纲错配——旧版用「从固定T日起算的累计收益路径」std 对比「日收益率」std，两者与基准的错配幅度不同（实测旧/新≈0.86），命中判定被扭曲；现统一为 T+1…T+H 日收益率 std，与 prepare() 的 fwd_vol_{h}d 完全同口径（实测差 0）。expected 标签由 vol_below/above_median 改为 vol_below/above_baseline（比较对象是 20 日滚动标准差本身，不是中位数）
+- v0.1.2: SCRIPT_VERSION 与 MODULE_INFO.version 已统一为 0.1.2
+- v0.1.1: score_share 只评逆势申购/获利赎回；顺势加仓/减仓与 direction_tag 重叠，不重复评
+- v0.1.1: share_chg_5d 从 history 的 share 自己算，不依赖 04 的 pct 文件；share 列缺失时降级为“无份额数据”
+- v0.1.1: share_chg_5d 需要同一 code 至少 6 天 history，冷启动期为 NaN，score_share 输出 0 条
 
 ### 运行环境（自动采集）
 
