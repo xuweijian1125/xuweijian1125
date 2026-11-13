@@ -54,6 +54,36 @@ def _copy_dir(src: Path, dst: Path) -> int:
     return sum(1 for _ in dst.rglob("*") if _.is_file())
 
 
+def _guard_history_overwrite(version_dir: Path) -> str | None:
+    """防止 --force 删掉历史快照。
+
+    背景：发布目录名取自 00_validate.py 的 SCRIPT_VERSION。
+    修复后 00 升到 0.2.4，而 releases/v0.2.4 是一个历史快照。
+    此时 `1_初始化架构.bat --force` 会 rmtree 掉那份历史代码。
+
+    规则：目标目录已存在、且不是 current.txt 指向的当前版本时，
+    视为历史快照，拒绝重建（返回错误信息）。
+    """
+    if not version_dir.exists():
+        return None
+    current = ""
+    if CURRENT_FILE.exists():
+        try:
+            current = CURRENT_FILE.read_text(encoding="utf-8").strip()
+        except Exception:
+            current = ""
+    if current and version_dir.name == current:
+        return None  # 重建当前版本是正常操作
+    return (
+        f"[错误] {version_dir.name} 已存在且不是当前版本（current={current or '空'}），"
+        f"判定为历史快照，拒绝删除重建。\n"
+        f"  原因：发布目录名取自 00_validate.py 的 SCRIPT_VERSION，"
+        f"与历史快照编号可能重合。\n"
+        f"  请改用 apply_staging.py 生成递增的新版本（推荐），"
+        f"或先手动把该历史目录改名备份。"
+    )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="初始化 releases 目录")
     parser.add_argument("--force", action="store_true", help="已存在则删除重建")
@@ -68,6 +98,13 @@ def main() -> int:
 
     version = _read_version()
     version_dir = RELEASES_DIR / f"v{version}"
+
+    # --force 也不允许删历史快照
+    if args.force:
+        guard = _guard_history_overwrite(version_dir)
+        if guard:
+            print(guard)
+            return 1
 
     if version_dir.exists() and not args.force:
         print(f"[跳过] {version_dir} 已存在。如需重建，加 --force")
