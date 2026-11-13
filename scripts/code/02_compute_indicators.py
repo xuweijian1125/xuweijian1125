@@ -43,32 +43,38 @@ OPTION_TYPE_MAP = {
 }
 
 
-def _load_pricing_params() -> None:
-    """从配置读取利率/分红率/年化基准；读不到就保持模块默认值。
+def _load_pricing_params(strict: bool = False) -> None:
+    """从配置读取利率/分红率/年化基准。
 
-    刻意不抛异常：update_map.py 会 exec 本模块顶层，
-    配置缺失不应导致架构文档生成失败。
+    strict=False 用于模块顶层（update_map.py 会 exec 顶层，
+    配置缺失不应导致架构文档生成失败）；
+    strict=True 在 run_compute() 入口调用，坏配置直接抛错阻断。
     """
     global RISK_FREE_RATE, DIVIDEND_YIELD
     global TRADING_DAYS_PER_YEAR, CALENDAR_DAYS_PER_YEAR, GEX_HALFLIFE_DAYS
-    try:
-        # 显式把本脚本所在目录加入搜索路径：
-        # common 包与脚本同级，不应依赖调用方的 cwd。
-        _here = str(Path(__file__).resolve().parent)
-        if _here not in sys.path:
-            sys.path.insert(0, _here)
-        from common.config import load_settings
-        s = load_settings()
-        pricing = s.get("pricing", {}) or {}
-        RISK_FREE_RATE = float(pricing.get("risk_free_rate", RISK_FREE_RATE))
-        DIVIDEND_YIELD = float(pricing.get("dividend_yield", DIVIDEND_YIELD))
-        ann = s.get("annualization", {}) or {}
-        TRADING_DAYS_PER_YEAR = int(ann.get("trading_days", TRADING_DAYS_PER_YEAR))
-        CALENDAR_DAYS_PER_YEAR = int(ann.get("calendar_days", CALENDAR_DAYS_PER_YEAR))
-        th = s.get("thresholds", {}) or {}
-        GEX_HALFLIFE_DAYS = float(th.get("gex_halflife_days", GEX_HALFLIFE_DAYS))
-    except Exception as e:
-        print(f"[警告] 02 读取定价参数失败，沿用模块默认值: {e}")
+    # 显式把本脚本所在目录加入搜索路径：
+    # common 包与脚本同级，不应依赖调用方的 cwd。
+    _here = str(Path(__file__).resolve().parent)
+    if _here not in sys.path:
+        sys.path.insert(0, _here)
+    if strict:
+        from common.config import load_settings_strict
+        s = load_settings_strict()
+    else:
+        try:
+            from common.config import load_settings
+            s = load_settings()
+        except Exception as e:
+            print(f"[警告] 02 读取定价参数失败，沿用模块默认值: {e}")
+            return
+    pricing = s.get("pricing", {}) or {}
+    RISK_FREE_RATE = float(pricing.get("risk_free_rate", RISK_FREE_RATE))
+    DIVIDEND_YIELD = float(pricing.get("dividend_yield", DIVIDEND_YIELD))
+    ann = s.get("annualization", {}) or {}
+    TRADING_DAYS_PER_YEAR = int(ann.get("trading_days", TRADING_DAYS_PER_YEAR))
+    CALENDAR_DAYS_PER_YEAR = int(ann.get("calendar_days", CALENDAR_DAYS_PER_YEAR))
+    th = s.get("thresholds", {}) or {}
+    GEX_HALFLIFE_DAYS = float(th.get("gex_halflife_days", GEX_HALFLIFE_DAYS))
 
 
 _load_pricing_params()
@@ -411,6 +417,8 @@ def _locate_validation_json(parquet_path):
 
 
 def run_compute(validated_dir, output_dir, data_date_str=None, hv_window=MIN_HV_WINDOW, hist_close_path=None):
+    # v0.3.4: 业务入口严格校验配置，坏 JSON 直接抛错而非静默用默认值
+    _load_pricing_params(strict=True)
     m = IndicatorManifest()
     m.run_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     m.python = platform.python_version()

@@ -1,0 +1,11 @@
+# 期权观测系统 3.1 — 运行依赖
+#
+# 本机实测环境（2026-11-13）：Python 3.14.3 / pandas 3.0.3 / scipy 1.18.1 / numpy 2.4.6
+# 下限按实际使用的 API 保守设定；上限不锁，便于跟随 pandas 3.x 演进。
+
+numpy>=1.26
+pandas>=2.2
+scipy>=1.11
+pyarrow>=15.0        # parquet 读写引擎
+openpyxl>=3.1        # to_excel / read_excel
+xlrd>=2.0            # 读取通达信导出的 .xls

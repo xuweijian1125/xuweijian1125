@@ -90,6 +90,11 @@ def _deep_update(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, An
 
 
 def load_settings(path: Optional[Union[str, Path]] = None) -> Dict[str, Any]:
+    """宽松加载：配置缺失/损坏时回退默认值并打印警告。
+
+    保留此行为是为了 update_map.py exec 脚本顶层时不因坏配置崩溃。
+    业务脚本请改用 load_settings_strict()，避免口径静默漂移。
+    """
     result = copy.deepcopy(DEFAULT_SETTINGS)
     p = Path(path) if path is not None else DEFAULT_CONFIG_FILE
     if p.exists():
@@ -101,3 +106,45 @@ def load_settings(path: Optional[Union[str, Path]] = None) -> Dict[str, Any]:
         except Exception as e:
             print(f"[警告] 读配置失败，使用默认值: {p} ({e})")
     return result
+
+
+class ConfigError(RuntimeError):
+    """配置文件存在但无法解析/结构非法。"""
+
+
+def load_settings_strict(path: Optional[Union[str, Path]] = None) -> Dict[str, Any]:
+    """严格加载：配置文件存在但损坏时抛 ConfigError，绝不静默回退。
+
+    为什么需要它：
+    2026-11-11 曾因 settings.json 漏一个逗号，整份配置静默回退默认值，
+    日报口径漂移却无人察觉。业务脚本必须让这种错误显式失败。
+
+    配置文件「不存在」仍允许回退默认值（首次运行/最小部署场景），
+    但会打印明确提示。
+    """
+    result = copy.deepcopy(DEFAULT_SETTINGS)
+    p = Path(path) if path is not None else DEFAULT_CONFIG_FILE
+    if not p.exists():
+        print(f"[提示] 未找到配置文件，使用内置默认值: {p}")
+        return result
+    try:
+        with open(p, "r", encoding="utf-8") as f:
+            loaded = json.load(f)
+    except Exception as e:
+        raise ConfigError(
+            f"配置文件解析失败，已阻断运行（避免口径静默漂移）: {p}\n"
+            f"  原因: {e}\n"
+            f"  请修复 JSON 语法后重跑。"
+        ) from e
+    if not isinstance(loaded, dict):
+        raise ConfigError(f"配置文件顶层必须是 JSON 对象: {p}")
+    _deep_update(result, loaded)
+    return result
+
+
+def get_threshold(settings: Dict[str, Any], key: str, default: Any = None) -> Any:
+    """从 thresholds 段取参数，缺失时回落到 DEFAULT_SETTINGS 再回落到 default。"""
+    th = settings.get("thresholds", {}) or {}
+    if key in th:
+        return th[key]
+    return DEFAULT_SETTINGS.get("thresholds", {}).get(key, default)

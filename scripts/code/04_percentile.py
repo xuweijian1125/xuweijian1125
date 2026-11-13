@@ -23,17 +23,40 @@ from typing import List
 import numpy as np
 import pandas as pd
 
-SCRIPT_VERSION = "0.2.2"
+SCRIPT_VERSION = "0.2.3"
 
 PCT_FEATURES = ['atm_iv', 'hv', 'iv_hv_ratio', 'pcr_oi', 'gex_std', 'dist_put_pct', 'dist_call_pct', 'skew_near', 'term_near_far', 'chg', 'ret5', 'ret20', 'ret60', 'volratio', 'turnover', 'mainnet', 'ma5dist', 'amount', 'share_chg_5d']
 
+# v0.2.3: 窗口与门槛改为从 settings.json 读取（此前硬编码，改配置不生效）。
+# 用严格加载：配置损坏时抛错退出，不静默回退默认值。
 WINDOWS = [60, 120, 252]
 MAIN_WINDOW = 252
 MIN_SAMPLE = 60
+
+
+def _load_thresholds(strict: bool = False) -> None:
+    """从配置读取窗口与门槛。
+
+    strict=False 用于模块顶层导入（update_map.py 会 exec 顶层，
+    不应因坏配置导致架构文档生成失败）；
+    strict=True 在 run() 入口调用，配置损坏则抛错阻断业务运行。
+    """
+    global WINDOWS, MAIN_WINDOW, MIN_SAMPLE
+    _here = str(Path(__file__).resolve().parent)
+    if _here not in sys.path:
+        sys.path.insert(0, _here)
+    from common.config import load_settings, load_settings_strict, get_threshold
+    s = load_settings_strict() if strict else load_settings()
+    WINDOWS = list(get_threshold(s, "windows", WINDOWS))
+    MAIN_WINDOW = int(get_threshold(s, "main_window", MAIN_WINDOW))
+    MIN_SAMPLE = int(get_threshold(s, "min_sample", MIN_SAMPLE))
+
+
+_load_thresholds()
 # ============ MODULE_INFO（update_map.py 读取，勿删）============
 MODULE_INFO = {
     "name": "04_percentile.py",
-    "version": "0.2.2",
+    "version": "0.2.3",
     "inputs": ["data/features/features_history.parquet"],
     "outputs": ["data/features/features_pct_{date}.parquet"],
     "key_functions": ["compute_for_code", "compute_derived", "_pct_of"],
@@ -167,6 +190,8 @@ def compute_for_code(g: pd.DataFrame) -> pd.DataFrame:
 
 
 def run(features_dir: str, data_date: str) -> int:
+    # v0.2.3: 业务入口严格校验配置，坏 JSON 直接抛错而非静默用默认值
+    _load_thresholds(strict=True)
     feat_path = Path(features_dir)
     history_file = feat_path / "features_history.parquet"
     if not history_file.exists():

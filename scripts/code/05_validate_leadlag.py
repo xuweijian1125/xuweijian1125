@@ -24,7 +24,7 @@ import numpy as np
 import pandas as pd
 from scipy import stats
 
-SCRIPT_VERSION = "0.1.0"
+SCRIPT_VERSION = "0.1.1"
 
 MIN_DAYS_FOR_GROUP = 60
 MIN_DAYS_FOR_REGRESSION = 120
@@ -32,17 +32,42 @@ MIN_DAYS_FOR_WALKFORWARD = 200
 
 HORIZONS = [5, 20]
 
+# 市场基准（用于回归控制变量）
+MARKET_CODE = "510500"
+
+
+def _load_thresholds(strict: bool = False) -> None:
+    """v0.1.1: 门槛/窗口/基准从 settings.json 读取（此前硬编码）。
+
+    顶层导入用宽松模式（update_map.py 会 exec 顶层）；
+    run() 入口用严格模式，坏配置直接抛错。
+    注意 HORIZONS 变化会改变 TARGETS 列名，故一并重算。
+    """
+    global MIN_DAYS_FOR_GROUP, MIN_DAYS_FOR_REGRESSION, MIN_DAYS_FOR_WALKFORWARD
+    global HORIZONS, TARGETS, MARKET_CODE
+    _here = str(Path(__file__).resolve().parent)
+    if _here not in sys.path:
+        sys.path.insert(0, _here)
+    from common.config import load_settings, load_settings_strict, get_threshold
+    s = load_settings_strict() if strict else load_settings()
+    MIN_DAYS_FOR_GROUP = int(get_threshold(s, "min_days_for_group", MIN_DAYS_FOR_GROUP))
+    MIN_DAYS_FOR_REGRESSION = int(get_threshold(s, "min_days_for_regression", MIN_DAYS_FOR_REGRESSION))
+    MIN_DAYS_FOR_WALKFORWARD = int(get_threshold(s, "min_days_for_walkforward", MIN_DAYS_FOR_WALKFORWARD))
+    HORIZONS = list(get_threshold(s, "horizons", HORIZONS))
+    TARGETS = ([f"fwd_ret_{h}d" for h in HORIZONS]
+               + [f"fwd_vol_{h}d" for h in HORIZONS]
+               + [f"fwd_mdd_{h}d" for h in HORIZONS])
+    MARKET_CODE = str((s.get("market", {}) or {}).get("code", MARKET_CODE))
+
+
+_load_thresholds()
+
 # 参与检验的特征（原值，分位可选）
 BASE_FEATURES = [
     "atm_iv", "hv", "iv_hv_ratio", "pcr_oi", "gex_std",
     "dist_put_pct", "dist_call_pct", "skew_near", "term_near_far",
     "chg", "ret5", "ret20", "ret60", "volratio", "turnover", "mainnet", "ma5dist",
 ]
-
-TARGETS = [f"fwd_ret_{h}d" for h in HORIZONS] + [f"fwd_vol_{h}d" for h in HORIZONS] + [f"fwd_mdd_{h}d" for h in HORIZONS]
-
-# 市场基准（用于回归控制变量）
-MARKET_CODE = "510500"
 # ============ MODULE_INFO（update_map.py 读取，勿删）============
 MODULE_INFO = {
     "name": "05_validate_leadlag.py",
@@ -264,6 +289,8 @@ def walk_forward(df: pd.DataFrame, feature: str, target: str, market_target: str
 
 
 def run(features_dir: str, output_dir: str, data_date: str) -> int:
+    # v0.1.1: 业务入口严格校验配置
+    _load_thresholds(strict=True)
     feat_path = Path(features_dir)
     out_path = Path(output_dir)
     out_path.mkdir(parents=True, exist_ok=True)
