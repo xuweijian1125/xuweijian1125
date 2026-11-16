@@ -39,7 +39,7 @@ from typing import Any, Dict, List, Optional
 import numpy as np
 import pandas as pd
 
-SCRIPT_VERSION = "0.1.3"
+SCRIPT_VERSION = "0.1.7"
 
 # ============ 结构标签阈值（看到结果前写死；改阈值请打时间戳）============
 STRUCTURE_THRESHOLDS = {'iv_chg_high_pct': 0.9, 'iv_chg_low_pct': 0.6, 'term_slope_flat_pct': 0.7, 'liquid_ratio_min': 0.5, 'mechanical_gamma_conc': 0.3, 'mechanical_oi_top_pct': 0.1, 'mechanical_round_tol': 0.05, 'abs_far_iv_high': 0.01, 'abs_near_iv_low': 0.005, 'abs_event_both': 0.015, 'share_chg_high': 0.05}
@@ -49,12 +49,25 @@ MIN_EVENTS_PER_LABEL = 5
 MIN_DAYS_FOR_PCT = 10
 ROLLING_WINDOW = 60
 
-STRUCTURE_LABELS = ['A_forward', 'B_event', 'C_noise', 'D_hedge', 'E_normal', 'F_share_divergence']
+STRUCTURE_LABELS = ['A_forward', 'B_event', 'C_noise', 'D_hedge', 'E_normal', 'F_share_divergence',
+                    'G_no_option', 'H_out_of_scope']
+
+# v0.1.6: 标签语义速查（供日报与摘要引用，避免 C_noise 一词多义）
+LABEL_MEANING = {
+    'A_forward': '远月先动（提前量信号）',
+    'B_event': '近远月同向大幅变化（事件）',
+    'C_noise': '流动性差或确实无信号',
+    'D_hedge': '机械对冲（做市商/结构化产品，非方向观点）',
+    'E_normal': '常态（无显著结构特征）',
+    'F_share_divergence': '份额背离事件（已纳入验证）',
+    'G_no_option': '无自身期权，指标天然缺失（不是没信号）',
+    'H_out_of_scope': '有显著份额信号但不在验证范围（主动排除，非无信号）',
+}
 
 # ============ MODULE_INFO ============
 MODULE_INFO = {
     "name": "05b_structure_validation.py",
-    "version": "0.1.3",
+    "version": "0.1.7",
     "inputs": [
         "data/features/features_history.parquet",
         "data/indicators/indicators_{date}.parquet（可选）",
@@ -69,8 +82,15 @@ MODULE_INFO = {
         "compute_structure_labels", "define_events",
         "compute_lead_time", "stratified_event_study",
         "conditional_hit_rate", "baseline_compare",
+        "_share_signal_shared",
     ],
     "known_pitfalls": [
+        "v0.1.4: share_signal 改为 import 04 的 share_signal_of，本地不再复制判定；04 缺失或版本不匹配直接抛错，不静默降级",
+        "v0.1.6: C_noise 拆为三个标签——G_no_option(无自身期权)/H_out_of_scope(信号在验证范围外)/C_noise(真无信号或流动性差)；实测原16个C_noise全是无期权，其中6个有显著份额变化",
+        "v0.1.6: 顺势类仍不进F(保持背离语义)，但07 v0.1.4起纳入评分——direction_tag只看现货指标不含份额，原不评理由不成立",
+        "v0.1.5: F白名单纳入横盘吸筹/横盘派发（经用户确认）；5%阈值不动",
+        "v0.1.5: 0事件的真因是双门槛错开(变化大的属顺势/横盘被白名单拦，进白名单的又不足5%)，不是near_iv顺序——F判断早在v0.1.2就已前置",
+        "v0.1.4: 04 新增横盘吸筹/横盘派发两类，方向按份额增减定bullish/bearish",
         "08 完全独立，00-07 零改动；只读 features_history 和 indicators",
         "indicators parquet 缺失时降级为粗粒度标签（无 liquid/mechanical）",
         "结构标签阈值写死；看到 60 天结果前不得修改；修改必须打时间戳",
@@ -87,6 +107,11 @@ MODULE_INFO = {
         "v0.1.2: F_share_divergence 判断提到 near_iv 缺失返回之前——否则 B 区 17 个行业 ETF 全部被 C_noise 拦截，F 永远不会触发",
         "v0.1.2: F 优先级高于 D_hedge——份额背离是主动信号，机械对冲是被动状态；A 区宽基 ETF 份额背离时判 F 而非 D_hedge",
         "v0.1.2: share_chg_5d 需要同一 code 至少 6 天 history，冷启动期为 NaN，F 不会触发",
+        "v0.1.7: 两融数据并入(margin_*列)，数据源在项目外的两融数据目录(由 common.paths.get_margin_dir 定位)，由 fetch_margin.py 下载；目录缺失时全 NaN 不阻断",
+        "v0.1.7: 两融5日变化率按全局交易日历对齐后位移，不能对该标的已有行 shift(5)——深市晚一天披露会让窗口静默错位；窗口内6个观测缺一即 NaN",
+        "v0.1.7: 深市无偿还额列，一律 NaN；不得用买入减余额差分反推(实测误差0.53亿)",
+        "v0.1.7: 杠杆水位比分母 share(亿份)×1e8×close 是估算流通市值，份额单位由比值区间反推确认(5只标的1.7%~4.2%)，非交易所口径",
+        "v0.1.7: _mech_state_of 入参可能是 dict(并入两融字段后)或 Series，直接调 .to_dict() 会对 dict 报错",
     ],
 }
 # ================================================================
@@ -130,6 +155,39 @@ def _num(v, default=np.nan) -> float:
         return f if not np.isnan(f) else default
     except Exception:
         return default
+
+
+def _load_share_signal_fn():
+    """取 04 的 share_signal_of 作为唯一份额判定入口。
+
+    04 文件名以数字开头，不能直接 import，故用 importlib 按路径加载。
+    加载失败时抛错而非静默降级——份额判定必须与 04 完全一致，
+    宁可中断也不允许两套口径并存。
+    """
+    import importlib.util as _ilu
+    p = Path(__file__).resolve().parent / "04_percentile.py"
+    if not p.exists():
+        raise FileNotFoundError(f"份额判定依赖 04_percentile.py，未找到: {p}")
+    spec = _ilu.spec_from_file_location("_share_signal_src", p)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"无法加载 04_percentile.py: {p}")
+    mod = _ilu.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    fn = getattr(mod, "share_signal_of", None)
+    if fn is None:
+        raise AttributeError("04_percentile.py 缺少 share_signal_of，版本不匹配")
+    return fn
+
+
+_SHARE_SIGNAL_FN = _load_share_signal_fn()
+
+
+def _share_signal_shared(row) -> str:
+    """把行传给 04 的判定函数（ NaN 归一后调用，口径完全一致）。"""
+    return _SHARE_SIGNAL_FN({
+        "ret5": _num(row.get("ret5")),
+        "share_chg_5d": _num(row.get("share_chg_5d")),
+    })
 
 
 def _rolling_pct_rank(s: pd.Series, window: int = ROLLING_WINDOW,
@@ -184,22 +242,12 @@ def _enrich_with_changes(features: pd.DataFrame) -> pd.DataFrame:
 
         df["share_chg_5d"] = df.groupby("code")["share"].transform(_pct_chg5)
 
+        # v0.1.4: 复用 04 的唯一判定入口，不再本地复制一份。
+        # 原本地实现与 04 同样有 ret5==0 落空的 bug，
+        # 两处各修一次极易漂移，故统一 import。
         def _share_signal_row(row):
-            r5v = _num(row.get("ret5"))
-            sc = _num(row.get("share_chg_5d"))
-            if pd.isna(r5v) or pd.isna(sc):
-                return "无份额数据"
-            if abs(sc) < 0.03:
-                return "无显著信号"
-            if r5v < 0 and sc > 0:
-                return "逆势申购"
-            if r5v > 0 and sc < 0:
-                return "获利赎回"
-            if r5v > 0 and sc > 0:
-                return "顺势加仓"
-            if r5v < 0 and sc < 0:
-                return "顺势减仓"
-            return "无显著信号"
+            """兼容外壳：保留原函数名，判定统一走 04 的 share_signal_of。"""
+            return _share_signal_shared(row)
 
         df["share_signal"] = df.apply(_share_signal_row, axis=1)
     else:
@@ -344,15 +392,40 @@ def _label_structure(row, thresholds: Dict[str, float]) -> str:
     share_signal = str(row.get("share_signal", "") or "")
     share_chg = _num(row.get("share_chg_5d"))
     share_high = thresholds.get("share_chg_high", 0.05)
-    if (share_signal in ("逆势申购", "获利赎回")
+    # v0.1.5: 白名单纳入横盘吸筹/横盘派发（04 v0.2.4 新增的两类）。
+    # 原先只认逆势申购/获利赎回，与 5% 阈值形成"双门槛错开"：
+    # 变化最大的银行+10.57%、半导体+9.32% 属顺势/横盘被白名单拦，
+    # 进白名单的石油+4.27%、科创50-3.18% 又不足 5% → 22 标的 0 事件。
+    # 顺势加仓/减仓不进 F（保持"背离事件"语义），但自 07 v0.1.4 起纳入评分。
+    _F_WL = ("逆势申购", "获利赎回", "横盘吸筹", "横盘派发")
+    if (share_signal in _F_WL
             and pd.notna(share_chg)
             and abs(share_chg) > share_high):
         return "F_share_divergence"
 
     liquid_ratio = _num(row.get("liquid_ratio"))
     near_iv = _num(row.get("near_atm_iv"))
+
+    # v0.1.6: 拆分原 C_noise 承载的三种含义。
+    # 实测 11-13 的 16 个 C_noise 全部是"无自身期权"，其中 6 个有
+    # 显著份额变化(>=3%)却被白名单排除——读者无法区分"真没信号"、
+    # "没数据"、"信号被主动排除"。现按成因分三个标签：
+    #   H_out_of_scope：有显著份额信号但不在 F 验证范围（主动排除）
+    #   G_no_option   ：无自身期权，near_iv 天然缺失（数据缺失）
+    #   C_noise       ：流动性差或确实无信号（保留原义）
+    _has_share_signal = (
+        share_signal not in ("", "无份额数据", "无显著信号")
+        and pd.notna(share_chg)
+        and abs(share_chg) >= 0.03
+    )
+    if _has_share_signal and share_signal not in _F_WL:
+        return "H_out_of_scope"
+
     if pd.isna(near_iv):
-        return "C_noise"
+        # 有份额信号但幅度不足 5%：属未达阈值，仍归数据缺失但可追溯
+        if _has_share_signal:
+            return "H_out_of_scope"
+        return "G_no_option"
     if pd.notna(liquid_ratio) and liquid_ratio < thresholds["liquid_ratio_min"]:
         return "C_noise"
 
@@ -426,7 +499,171 @@ def _event_direction(row) -> str:
             return "bullish"
         if signal == "获利赎回":
             return "bearish"
+        # v0.1.5: 横盘类按份额方向定多空。价格持平不构成方向证据，
+        # 但份额显著增/减本身是资金流向证据，故给方向而非 unknown。
+        if signal == "横盘吸筹":
+            return "bullish"
+        if signal == "横盘派发":
+            return "bearish"
     return "unknown"
+
+
+def _load_mechanism_module():
+    """加载机制状态模块（common/mechanism_state.py）。
+
+    v0.1.7：机制层融入本脚本，不新建 08 脚本、不新建 data/model 目录。
+    模块缺失时返回 None，mech_* 列填 NaN 并标 unavailable，
+    不阻断结构标签主流程（机制层是增量信息，不是必需项）。
+    """
+    try:
+        from common import mechanism_state as _ms
+        return _ms
+    except Exception:
+        try:
+            import importlib.util as _ilu
+            p = Path(__file__).resolve().parent / "common" / "mechanism_state.py"
+            if not p.exists():
+                return None
+            spec = _ilu.spec_from_file_location("_mech_state", p)
+            if spec is None or spec.loader is None:
+                return None
+            mod = _ilu.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            return mod
+        except Exception:
+            return None
+
+
+_MECH_MOD = _load_mechanism_module()
+
+
+def _mech_config() -> Dict[str, Any]:
+    """从 settings.json 的 mechanism 段读配置；缺失则用模块默认。
+
+    05b 本身用写死的 STRUCTURE_THRESHOLDS，没有配置加载器，
+    故此处直接读 JSON，不引入 common.config 依赖（避免改动导入契约）。
+    读不到就返回空 dict，由模块用 DEFAULT_CONFIG，不阻断。
+    """
+    try:
+        p = Path(__file__).resolve().parent.parent / "config" / "settings.json"
+        if not p.exists():
+            return {}
+        cfg = json.loads(p.read_text(encoding="utf-8"))
+        return cfg.get("mechanism", {}) or {}
+    except Exception:
+        return {}
+
+
+_MARGIN_MOD = None
+_MARGIN_PANEL = None
+_MARGIN_TRIED = False
+
+
+def _load_margin_module():
+    """加载两融读取模块。缺失时返回 None，不阻断（两融是增量信息）。"""
+    try:
+        from common import margin_data as _md
+        return _md
+    except Exception:
+        try:
+            import importlib.util as _ilu
+            p = Path(__file__).resolve().parent / "common" / "margin_data.py"
+            if not p.exists():
+                return None
+            spec = _ilu.spec_from_file_location("_margin_data", p)
+            if spec is None or spec.loader is None:
+                return None
+            mod = _ilu.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            return mod
+        except Exception:
+            return None
+
+
+def _margin_panel():
+    """惰性加载两融面板（整个运行期只读一次）。
+
+    数据目录在项目外（D:\\办公文件\\融资融券数据），由 fetch_margin.py
+    每日下载。目录不存在/无文件时返回空面板，mech 去杠杆项自动 NaN。
+    """
+    global _MARGIN_MOD, _MARGIN_PANEL, _MARGIN_TRIED
+    if _MARGIN_TRIED:
+        return _MARGIN_PANEL
+    _MARGIN_TRIED = True
+    _MARGIN_MOD = _load_margin_module()
+    if _MARGIN_MOD is None:
+        return None
+    try:
+        raw = _MARGIN_MOD.load_margin_panel()
+        _MARGIN_PANEL = _MARGIN_MOD.compute_margin_metrics(raw)
+    except Exception:
+        _MARGIN_PANEL = None
+    return _MARGIN_PANEL
+
+
+def _margin_fields_of(code: str, date: str, r) -> Dict[str, Any]:
+    """取该标的当日两融字段，并算杠杆水位比。
+
+    水位比分母 = share(亿份)×1e8×close。份额单位经区间反推确认。
+    缺任一输入则 NaN，不猜、不填 0。
+    """
+    blank = {"margin_deleverage_5d": np.nan,
+             "margin_repay_buy_ratio": np.nan,
+             "margin_level_ratio": np.nan,
+             "margin_data_status": "no_file"}
+    panel = _margin_panel()
+    if panel is None or _MARGIN_MOD is None:
+        return blank
+    try:
+        st = _MARGIN_MOD.margin_state_of(str(code), str(date), panel)
+    except Exception:
+        return blank
+    out = {
+        "margin_deleverage_5d": st.get("margin_deleverage_5d", np.nan),
+        "margin_repay_buy_ratio": st.get("margin_repay_buy_ratio", np.nan),
+        "margin_data_status": st.get("margin_data_status", "no_file"),
+    }
+    bal = st.get("margin_balance", np.nan)
+    share = r.get("share")
+    close = r.get("close")
+    ratio = np.nan
+    try:
+        if (pd.notna(bal) and share is not None and close is not None
+                and pd.notna(share) and pd.notna(close)
+                and float(share) > 0 and float(close) > 0):
+            cap = float(share) * 1e8 * float(close)
+            if cap > 0:
+                ratio = float(bal) / cap
+    except Exception:
+        ratio = np.nan
+    out["margin_level_ratio"] = ratio
+    return out
+
+
+def _mech_state_of(r) -> Dict[str, Any]:
+    """算单标的机制状态。模块不可用时全部 NaN 并标 unavailable。"""
+    cols = (getattr(_MECH_MOD, "MECH_COLUMNS", None) or [
+        "mech_gamma_regime", "mech_wall_score", "mech_redemption_pressure",
+        "mech_liquidity_stress", "mech_leverage_pressure", "mech_homogeneity",
+        "mech_amplifier_score", "mech_buffer_score", "mech_regime_label",
+        "mech_state_missing", "mech_state_status",
+    ])
+    if _MECH_MOD is None:
+        out = {c: np.nan for c in cols}
+        out["mech_regime_label"] = ""
+        out["mech_state_missing"] = ""
+        out["mech_state_status"] = "module_unavailable"
+        return out
+    try:
+        # v0.1.8: 入参可能是 Series（旧调用）或 dict（并入两融字段后）
+        d = r if isinstance(r, dict) else r.to_dict()
+        return _MECH_MOD.compute_mechanism_state(d, _mech_config())
+    except Exception as e:
+        out = {c: np.nan for c in cols}
+        out["mech_regime_label"] = ""
+        out["mech_state_missing"] = ""
+        out["mech_state_status"] = f"error:{type(e).__name__}"
+        return out
 
 
 def compute_structure_labels(
@@ -474,6 +711,20 @@ def compute_structure_labels(
             "share_chg_5d": r.get("share_chg_5d"),
             "share_signal": r.get("share_signal"),
         }
+        # v0.1.8: 两融数据并入（去杠杆速度/偿还买入比/杠杆水位）。
+        # 先把两融字段塞进 r 的副本，机制层才能读到去杠杆通道。
+        mf = _margin_fields_of(r["code"], date, r)
+        row.update({
+            "margin_deleverage_5d": mf["margin_deleverage_5d"],
+            "margin_repay_buy_ratio": mf["margin_repay_buy_ratio"],
+            "margin_level_ratio": mf["margin_level_ratio"],
+            "margin_data_status": mf["margin_data_status"],
+        })
+        r_mech = r.to_dict()
+        r_mech.update(mf)
+        # v0.1.7: 机制状态层（规则版）并入本表，不新建独立管线。
+        # 只新增 mech_* 列，不改上面任何既有列与 structure_label 判定。
+        row.update(_mech_state_of(r_mech))
         rows.append(row)
     return pd.DataFrame(rows)
 
@@ -888,7 +1139,13 @@ def run(indicators_dir: str, features_dir: str, validation_dir: str,
         f"- 合约级 indicators：{'有' if m.indicators_file else '无（粗粒度）'}",
         "",
         "> 08 完全独立，不改 00-07。只作观察，不构成交易信号。",
-        "> 结构标签阈值写死；看到 60 天结果前不得修改。\n",
+        "> 结构标签阈值写死；看到 60 天结果前不得修改。",
+        "",
+        "> **标签语义**：C_noise=真无信号或流动性差；G_no_option=无自身期权(数据缺失，非无信号)；"
+        "H_out_of_scope=有显著份额信号但不在事件验证范围(主动排除，非无信号)。",
+        "> **⚠ 样本口径**：本表 F_share_divergence 与分层事件研究只收四类背离信号"
+        "(逆势申购/获利赎回/横盘吸筹/横盘派发)；07 评分卡 share_divergence 收全部六类"
+        "(另含顺势加仓/减仓)。两份报告 n 不同是口径差异，命中率不可直接对比。\n",
         "---\n",
         "## 当日结构分布\n",
     ]
