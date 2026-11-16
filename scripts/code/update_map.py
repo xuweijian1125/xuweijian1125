@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import argparse
+import re
 import sys
 import types
 from datetime import datetime
@@ -50,8 +51,17 @@ def load_module_info(script_path: Path) -> Optional[Dict]:
 
 
 def load_all_module_info() -> List[Dict]:
+    """扫业务脚本的 MODULE_INFO。
+
+    v1.1 修复：原 glob "[0-9][0-9]_*.py" 要求两位数字后紧跟下划线，
+    漏掉 05b_structure_validation.py 这类带字母后缀的脚本
+    （run_all 用的是 "[0-9][0-9]*_*.py"，能匹配；两处 pattern 不一致）。
+    现与 run_all / auto_version 的口径对齐：^\\d\\d[a-z]?_
+    """
     results = []
-    for p in sorted(SCRIPT_DIR.glob("[0-9][0-9]_*.py")):
+    for p in sorted(SCRIPT_DIR.glob("[0-9][0-9]*_*.py")):
+        if not re.match(r"^\d\d[a-z]?_", p.name):
+            continue
         info = load_module_info(p)
         if info:
             info["_file"] = p.name

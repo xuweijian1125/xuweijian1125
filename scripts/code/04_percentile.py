@@ -23,7 +23,7 @@ from typing import List
 import numpy as np
 import pandas as pd
 
-SCRIPT_VERSION = "0.2.3"
+SCRIPT_VERSION = "0.2.5"
 
 PCT_FEATURES = ['atm_iv', 'hv', 'iv_hv_ratio', 'pcr_oi', 'gex_std', 'dist_put_pct', 'dist_call_pct', 'skew_near', 'term_near_far', 'chg', 'ret5', 'ret20', 'ret60', 'volratio', 'turnover', 'mainnet', 'ma5dist', 'amount', 'share_chg_5d']
 
@@ -56,11 +56,14 @@ _load_thresholds()
 # ============ MODULE_INFO（update_map.py 读取，勿删）============
 MODULE_INFO = {
     "name": "04_percentile.py",
-    "version": "0.2.3",
+    "version": "0.2.5",
     "inputs": ["data/features/features_history.parquet"],
     "outputs": ["data/features/features_pct_{date}.parquet"],
-    "key_functions": ["compute_for_code", "compute_derived", "_pct_of"],
+    "key_functions": ["compute_for_code", "compute_derived", "_pct_of", "share_signal_of"],
     "known_pitfalls": [
+        "v0.2.5: volratio_trend 分母改为 shift(1).rolling(5)（前5日不含今日）；历史值口径变更须重跑，原含今日会低估放量约10%",
+        "v0.2.4: share_signal_of 是唯一判定入口，05b 与 07 必须 import 复用，不得再复制（曾三处各存一份）",
+        "v0.2.4: 价格持平(ret5==0)且份额显著变动时判横盘吸筹/横盘派发，不再落空成无显著信号",
         "首日所有变化率全NaN是正常，第2天volratio_trend有值，第6天diff(5)有值",
         "分位窗口252，另有60/120辅助，MIN_SAMPLE=60标cold_start",
         "_pct_of要求至少10个有效值才返回，否则NaN",
@@ -83,6 +86,42 @@ def _num(g: pd.DataFrame, col: str) -> pd.Series:
     return pd.to_numeric(g[col], errors="coerce")
 
 
+SHARE_NOISE_THRESHOLD = 0.03
+
+
+def share_signal_of(row) -> str:
+    """份额四象限信号（唯一判定入口，05b 复用本函数）。
+
+    v0.2.4 修复：原实现四个分支全部要求 ret5>0 或 ret5<0，
+    ret5==0 时一个都不命中、直落"无显著信号"，
+    把 +9.3% 这种远超噪声阈值的申购显示成了噪声（159516 实例）。
+
+    现按"价格方向 × 份额方向"判定，价格持平单独成一类：
+    - 价格持平 + 份额显著增 → 横盘吸筹
+    - 价格持平 + 份额显著减 → 横盘派发
+    噪声阈值 |share_chg_5d| < 3% 不变。
+    """
+    r5v = row.get("ret5")
+    sc = row.get("share_chg_5d")
+    if pd.isna(r5v) or pd.isna(sc):
+        return "无份额数据"
+    if abs(sc) < SHARE_NOISE_THRESHOLD:
+        return "无显著信号"
+    if r5v < 0 and sc > 0:
+        return "逆势申购"
+    if r5v > 0 and sc < 0:
+        return "获利赎回"
+    if r5v > 0 and sc > 0:
+        return "顺势加仓"
+    if r5v < 0 and sc < 0:
+        return "顺势减仓"
+    if r5v == 0 and sc > 0:
+        return "横盘吸筹"
+    if r5v == 0 and sc < 0:
+        return "横盘派发"
+    return "无显著信号"
+
+
 def compute_derived(g: pd.DataFrame) -> pd.DataFrame:
     """变化率/持续性字段。需要按 date 升序。
     第一天所有结果都是 NaN，这是正确行为。
@@ -101,10 +140,13 @@ def compute_derived(g: pd.DataFrame) -> pd.DataFrame:
     gex = _num(g, "gex_std")
     out["gex_std_chg_5d"] = gex.diff(5)
 
-    # 3) 量比趋势：今日量比 / 5日均量比
+    # 3) 量比趋势：今日量比 / 前5日均量比（不含今日）
+    # v0.2.5 口径修正：原 rolling(5) 含当前点，分母被今日自身拉高，
+    # 系统性低估放量幅度（588000 实测 1.4119 → 应为 1.5706，低估 10.1%）。
+    # 改为 shift(1) 后再 rolling，分母只用今日之前的 5 个交易日。
     vr = _num(g, "volratio")
-    ma5 = vr.rolling(5, min_periods=2).mean()
-    out["volratio_trend"] = vr / ma5.replace(0, np.nan)
+    ma5_prev = vr.shift(1).rolling(5, min_periods=2).mean()
+    out["volratio_trend"] = vr / ma5_prev.replace(0, np.nan)
 
     # 4) 动量衰减：5日涨幅 - 20日涨幅/4
     r5 = _num(g, "ret5")
@@ -134,24 +176,15 @@ def compute_derived(g: pd.DataFrame) -> pd.DataFrame:
     out["share_chg_5d"] = _pct_chg(share, 5)
     out["share_chg_20d"] = _pct_chg(share, 20)
 
-    # 7) 份额四象限信号（v0.2.1）
+    # 7) 份额四象限信号（v0.2.1，v0.2.4 修边界）
     # 价格用 ret5，份额用 share_chg_5d；|share_chg_5d|<3% 记噪声
     def _share_signal(row):
-        r5v = row.get("ret5")
-        sc = row.get("share_chg_5d")
-        if pd.isna(r5v) or pd.isna(sc):
-            return "无份额数据"
-        if abs(sc) < 0.03:
-            return "无显著信号"
-        if r5v < 0 and sc > 0:
-            return "逆势申购"
-        if r5v > 0 and sc < 0:
-            return "获利赎回"
-        if r5v > 0 and sc > 0:
-            return "顺势加仓"
-        if r5v < 0 and sc < 0:
-            return "顺势减仓"
-        return "无显著信号"
+        """兼容外壳：保留原函数名，实际判定统一走 share_signal_of。
+
+        不再在此处复制判定逻辑——05b 也 import 同一入口，
+        避免两处各存一份导致口径漂移。
+        """
+        return share_signal_of(row)
 
     out["share_signal"] = out.apply(_share_signal, axis=1)
 

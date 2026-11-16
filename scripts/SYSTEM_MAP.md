@@ -374,7 +374,7 @@
 <!-- AUTO_START：以下由 update_map.py 自动生成，勿手动修改 -->
 
 
-_自动生成时间：2026-11-13 21:39:15_
+_自动生成时间：2026-11-16 09:22:52_
 
 ### 模块清单
 
@@ -382,11 +382,12 @@ _自动生成时间：2026-11-13 21:39:15_
 |---|---|---|---|
 | 00_validate.py | 0.2.4 | data/raw/*.xls（上海期权/深圳期权/现货观察池） | data/validated/validated_{date}.parquet, data/validated/validation_{date}.json |
 | 02_compute_indicators.py | 0.3.4 | data/validated/validated_{date}.parquet | data/indicators/indicators_{date}.parquet, data/indicators/surface_{date}.parquet, data/indicators/walls_{date}.parquet, data/indicators/iv_skew_{date}.parquet, data/indicators/iv_term_structure_{date}.parquet |
-| 03_spot_features.py | 0.3.5 | data/indicators/indicators_{date}.parquet, data/indicators/iv_skew_{date}.parquet, data/indicators/iv_term_structure_{date}.parquet, data/raw/现货观察池*.xls | data/features/features_today_{date}.parquet, data/features/features_history.parquet |
-| 04_percentile.py | 0.2.3 | data/features/features_history.parquet | data/features/features_pct_{date}.parquet |
+| 03_spot_features.py | 0.4.1 | data/indicators/indicators_{date}.parquet, data/indicators/iv_skew_{date}.parquet, data/indicators/iv_term_structure_{date}.parquet, data/raw/现货观察池*.xls | data/features/features_today_{date}.parquet, data/features/features_history.parquet |
+| 04_percentile.py | 0.2.5 | data/features/features_history.parquet | data/features/features_pct_{date}.parquet |
 | 05_validate_leadlag.py | 0.1.1 | data/features/features_history.parquet | data/validation/leadlag_report_{date}.xlsx |
-| 06_report.py | 0.4.14 | data/features/features_pct_{date}.parquet, data/features/features_today_{date}.parquet | reports/daily_report_{date}.md（完整版归档）, 最新日报.md（完整版，根目录，每次覆盖，有日期守卫） |
-| 07_scorecard.py | 0.1.2 | data/features/features_history.parquet | data/scorecard/scorecard_{date}.xlsx, data/scorecard/scorecard_summary_{date}.md |
+| 05b_structure_validation.py | 0.1.7 | data/features/features_history.parquet, data/indicators/indicators_{date}.parquet（可选） | data/validation/structure_{date}.parquet, data/validation/structure_events_history.parquet, data/validation/structure_report_{date}.xlsx, data/validation/structure_summary_{date}.md |
+| 06_report.py | 0.4.20 | data/features/features_pct_{date}.parquet, data/features/features_today_{date}.parquet | reports/daily_report_{date}.md（完整版归档）, 最新日报.md（完整版，根目录，每次覆盖，有日期守卫） |
+| 07_scorecard.py | 0.1.4 | data/features/features_history.parquet | data/scorecard/scorecard_{date}.xlsx, data/scorecard/scorecard_summary_{date}.md |
 
 ### 锚点清单（替换时逐条对照）
 
@@ -403,6 +404,7 @@ _自动生成时间：2026-11-13 21:39:15_
 - [ ] B区代理传导(proxy_*/PROXY_WEIGHTS硬编码)
 - [ ] NO_PROXY_CODES含518880(黄金不适用)
 - [ ] v0.3.4: 现货池新增 share 列（份额），缺失时 NaN，不阻断
+- [ ] v0.3.6: 新增 last_*/all_*/mid_oi_share/near_far_oi_coverage/n_expiries，旧列一个不删
 
 **06_report.py**
 - [ ] A区近忧/远虑/伏笔三节
@@ -417,8 +419,9 @@ _自动生成时间：2026-11-13 21:39:15_
 - **00_validate.py**：_adapt_option_df, _validate_contracts, _validate_schema, _validate_future_leakage, _read_spot_map, _infer_underlying
 - **02_compute_indicators.py**：_compute_gex, _compute_surface_matrix, _compute_iv_skew, _compute_iv_term_structure, _aggregate_walls, _classify_expiry_bucket, _classify_moneyness_bucket
 - **03_spot_features.py**：aggregate_option_features, compute_divergence, compute_b_proxy_features, compute_proxy_conduction, merge_features, append_history
-- **04_percentile.py**：compute_for_code, compute_derived, _pct_of
+- **04_percentile.py**：compute_for_code, compute_derived, _pct_of, share_signal_of
 - **05_validate_leadlag.py**：build_targets, group_test, regression_test, event_study, walk_forward, sample_size_check
+- **05b_structure_validation.py**：compute_structure_labels, define_events, compute_lead_time, stratified_event_study, conditional_hit_rate, baseline_compare, _share_signal_shared
 - **06_report.py**：weather_commentary, build_a_section, build_b_section, run, _get_direction_tag, _map_sky, _map_wind, _compose_term, interpret_row
 - **07_scorecard.py**：prepare, score_direction, score_wall, score_gex, score_momentum, score_share, summarize
 
@@ -446,6 +449,12 @@ _自动生成时间：2026-11-13 21:39:15_
 - v0.3.3: 定价参数经 _load_pricing_params() 从配置读取；该函数刻意吞异常，因 update_map.py 会 exec 本模块顶层
 
 **03_spot_features.py**
+- v0.4.0 口径变更: _quality 移除 GEX占比条件，只看 far_oi/far_oi_share；GEX占比分母是净额非绝对值之和，不适合做质量判据(510500实测181.5%)
+- v0.4.0 版本号说明: 分桶改动原编为0.3.6，与历史工程化四期的0.3.6撞号(同指两事)，故升次版号到0.4.0区分；语义变更属破坏性改动
+- v0.3.6(本系列) 口径变更: far 由末月改为次月，末月另存 last_*；far_*/term_slope_* 历史值不可直接跨版本比较，须重跑历史
+- 文档与代码不一致(已核实): CHANGELOG 称 v0.3.5 新增 far_gex_share_v2(绝对值分母)，但 v0.2.19~v0.2.22 代码中均无此字段，勿据文档以为已实现
+- v0.3.6: direction_score 持平/缺失记0（原记-1），方向分会变，_vote 为唯一投票入口
+- v0.3.6: proxy_gamma_score 只取GEX符号不看量级，各代理同号时恒为±1.00，是设计取舍不是bug
 - PROXY_WEIGHTS是硬编码主观权重，报告必须标'未验证'
 - append_history必须按(date, code)去重，同日重跑不重复
 - _classify_expiry_bucket按标的分别分near/mid/far，不能全局分
@@ -456,6 +465,9 @@ _自动生成时间：2026-11-13 21:39:15_
 - v0.3.4: 现货池份额列走 load_spot_pool 的 else 分支自动 _safe_float，无需改函数；share 原始值写进 features_history，变化率在 04 算
 
 **04_percentile.py**
+- v0.2.5: volratio_trend 分母改为 shift(1).rolling(5)（前5日不含今日）；历史值口径变更须重跑，原含今日会低估放量约10%
+- v0.2.4: share_signal_of 是唯一判定入口，05b 与 07 必须 import 复用，不得再复制（曾三处各存一份）
+- v0.2.4: 价格持平(ret5==0)且份额显著变动时判横盘吸筹/横盘派发，不再落空成无显著信号
 - 首日所有变化率全NaN是正常，第2天volratio_trend有值，第6天diff(5)有值
 - 分位窗口252，另有60/120辅助，MIN_SAMPLE=60标cold_start
 - _pct_of要求至少10个有效值才返回，否则NaN
@@ -467,6 +479,35 @@ _自动生成时间：2026-11-13 21:39:15_
 - 样本不足只输出sample_size+status两个sheet
 - build_targets用T+1到T+h收盘价，不含T日，避免未来函数
 - 分组60天，回归120天，walkforward200天
+
+**05b_structure_validation.py**
+- v0.1.4: share_signal 改为 import 04 的 share_signal_of，本地不再复制判定；04 缺失或版本不匹配直接抛错，不静默降级
+- v0.1.6: C_noise 拆为三个标签——G_no_option(无自身期权)/H_out_of_scope(信号在验证范围外)/C_noise(真无信号或流动性差)；实测原16个C_noise全是无期权，其中6个有显著份额变化
+- v0.1.6: 顺势类仍不进F(保持背离语义)，但07 v0.1.4起纳入评分——direction_tag只看现货指标不含份额，原不评理由不成立
+- v0.1.5: F白名单纳入横盘吸筹/横盘派发（经用户确认）；5%阈值不动
+- v0.1.5: 0事件的真因是双门槛错开(变化大的属顺势/横盘被白名单拦，进白名单的又不足5%)，不是near_iv顺序——F判断早在v0.1.2就已前置
+- v0.1.4: 04 新增横盘吸筹/横盘派发两类，方向按份额增减定bullish/bearish
+- 08 完全独立，00-07 零改动；只读 features_history 和 indicators
+- indicators parquet 缺失时降级为粗粒度标签（无 liquid/mechanical）
+- 结构标签阈值写死；看到 60 天结果前不得修改；修改必须打时间戳
+- date 字段在 features_history 里是字符串，08 内部统一字符串比较
+- far_oi_chg_1d 用 groupby diff 计算，features_history 里没有现成字段
+- 分位缺失时用绝对值兜底，但报告里必须标 cold_start_fallback=True
+- A_forward 方向由 skew_chg 符号决定；B_event 方向由 near_skew_chg 符号决定
+- 条件胜率只对 A_forward 事件计算；样本<3 不下结论
+- 事件历史按 (date, code, structure_label) 去重，同日重跑不重复
+- 08 不写回任何原表；只追加 structure_events_history
+- v0.1.1: SCRIPT_VERSION 常量仍是 0.1.0，与 MODULE_INFO.version 不一致（工具对顶层 str value 不加引号的 bug，未修；待 full_file 时同步）
+- v0.1.1: F_share_divergence 从 history 的 share 自己算 share_chg_5d，不依赖 04 的 pct 文件；share 列缺失时降级为“无份额数据”
+- v0.1.1: F_share_divergence 不走 IV 阈值检查，直接用 |share_chg_5d|>5% 作为事件触发
+- v0.1.2: F_share_divergence 判断提到 near_iv 缺失返回之前——否则 B 区 17 个行业 ETF 全部被 C_noise 拦截，F 永远不会触发
+- v0.1.2: F 优先级高于 D_hedge——份额背离是主动信号，机械对冲是被动状态；A 区宽基 ETF 份额背离时判 F 而非 D_hedge
+- v0.1.2: share_chg_5d 需要同一 code 至少 6 天 history，冷启动期为 NaN，F 不会触发
+- v0.1.7: 两融数据并入(margin_*列)，数据源在项目外的两融数据目录(由 common.paths.get_margin_dir 定位)，由 fetch_margin.py 下载；目录缺失时全 NaN 不阻断
+- v0.1.7: 两融5日变化率按全局交易日历对齐后位移，不能对该标的已有行 shift(5)——深市晚一天披露会让窗口静默错位；窗口内6个观测缺一即 NaN
+- v0.1.7: 深市无偿还额列，一律 NaN；不得用买入减余额差分反推(实测误差0.53亿)
+- v0.1.7: 杠杆水位比分母 share(亿份)×1e8×close 是估算流通市值，份额单位由比值区间反推确认(5只标的1.7%~4.2%)，非交易所口径
+- v0.1.7: _mech_state_of 入参可能是 dict(并入两融字段后)或 Series，直接调 .to_dict() 会对 dict 报错
 
 **06_report.py**
 - B区build_b_section曾被砍成3行，丢失天气解读——替换时必须保留anchors_b全部锚点
@@ -480,7 +521,20 @@ _自动生成时间：2026-11-13 21:39:15_
 - v0.4.8: interpret_row 负责组合含义
 - v0.4.9: interpret_row 每个状态词后加“含义/该关注”，不是定义
 - v0.4.10: 最新日报.md 直接写完整版；一句话结论移到每个标的末尾（天气解读之后）；build_brief_section 不再调用
-- v0.4.14: share_signal/share_chg_5d 来自 04 的 pct 文件；fallback 读 features_today 时两列为空，份额行显示“无份额数据”，不阻断
+- v0.4.14: share_signal/share_chg_5d 来自 04 的 pct 文件；fallback 读 features_today 时两列为空，份额行显示无份额数据，不阻断
+- v0.4.15: pct() 只用于已乘100的分位列；oi_share 等 0~1 小数必须用 pct_ratio()，混用会印成 0%
+- v0.4.15: 动量措辞走 _momentum_phrase，按 ret20 涨跌分语境；不得再一律写雨在加速
+- v0.4.15: 量比(今日量比)与量比趋势(除近5日均值)是两个指标，文案必须区分名称
+- v0.4.15: 已跌破PutWall时 _buffer_text 输出已破PutWall，不再谎报安全垫
+- v0.4.15: B区崩溃价整组数字均属代理标的，归属前置并同时给出本标的现价
+- v0.4.15: 远月=次月；A区新增口径行/末月行/全到期合计行，依赖 03 v0.3.6 的 last_*/all_* 列
+- v0.4.16: 量比趋势分母改前5日(不含今日)，措辞由较近5日改为较前5日；依赖 04 v0.2.5
+- v0.4.16: 份额新增横盘吸筹/横盘派发两类文案，与 04/05b/07 四处同口径
+- v0.4.19: 两融信息并入结构标签行(_margin_suffix)，无数据时不显示；措辞用去杠杆不用强平——偿还额含主动还款无法分离被动强平
+- v0.4.19: B区两融是本标的自身真实数据，必须标(本标的)与代理加权值分开，不得混进 _weighted 代理计算
+- v0.4.19: contested 标签(牵制存疑)——期权结构偏牵制但杠杆资金在撤，由 mech_state_status=buffer_vetoed_by_deleverage 触发
+- v0.4.19: _load_structure_map 是白名单，新增 margin_*/mech_deleverage_* 必须显式透传否则日报读不到
+- v0.4.20: 一句话资金分歧——份额是滞后5日指标，今日主力净流出或两融去杠杆时必须点出分歧，不得无条件称趋势有资金背书；interpret_row 新增可选 st 参数取结构行两融
 
 **07_scorecard.py**
 - 需要至少6天数据(T+1到T+5验证)，不足只输出status占位
@@ -489,7 +543,11 @@ _自动生成时间：2026-11-13 21:39:15_
 - HORIZON=5固定，VOL_LOOKBACK=20
 - v0.1.2: 修复 score_gex 量纲错配——旧版用「从固定T日起算的累计收益路径」std 对比「日收益率」std，两者与基准的错配幅度不同（实测旧/新≈0.86），命中判定被扭曲；现统一为 T+1…T+H 日收益率 std，与 prepare() 的 fwd_vol_{h}d 完全同口径（实测差 0）。expected 标签由 vol_below/above_median 改为 vol_below/above_baseline（比较对象是 20 日滚动标准差本身，不是中位数）
 - v0.1.2: SCRIPT_VERSION 与 MODULE_INFO.version 已统一为 0.1.2
-- v0.1.1: score_share 只评逆势申购/获利赎回；顺势加仓/减仓与 direction_tag 重叠，不重复评
+- v0.1.3: share_signal 改为 import 04 的 share_signal_of；此处原是第三份复制实现，同样有 ret5==0 落空缺陷
+- v0.1.4: score_share 扩至全六类(加顺势加仓/减仓)；原'与direction_tag重叠'理由不成立——direction_tag只看5个现货指标不含份额
+- v0.1.4: 本白名单是 05b F白名单的超集(6 vs 4)，两者不再要求相等；F保持背离语义，评分覆盖全部份额信号
+- v0.1.3: score_share 白名单纳入横盘吸筹/横盘派发，与 05b 的 F 事件定义同步，否则出了事件却不验证
+- v0.1.1: score_share 顺势加仓/减仓与 direction_tag 重叠，不重复评
 - v0.1.1: share_chg_5d 从 history 的 share 自己算，不依赖 04 的 pct 文件；share 列缺失时降级为“无份额数据”
 - v0.1.1: share_chg_5d 需要同一 code 至少 6 天 history，冷启动期为 NaN，score_share 输出 0 条
 

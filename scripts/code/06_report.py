@@ -32,7 +32,7 @@ import pandas as pd
 
 from common.config import load_settings
 
-SCRIPT_VERSION = "0.4.14"
+SCRIPT_VERSION = "0.4.20"
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 _PROJECT_ROOT_ENV = os.environ.get("OPTION_PROJECT_ROOT", "").strip()
@@ -51,7 +51,7 @@ if _TERM_STYLE not in ("weather", "plain", "both"):
 
 MODULE_INFO = {
     "name": "06_report.py",
-    "version": "0.4.14",
+    "version": "0.4.20",
     "inputs": ["data/features/features_pct_{date}.parquet", "data/features/features_today_{date}.parquet"],
     "outputs": [
         "reports/daily_report_{date}.md（完整版归档）",
@@ -88,7 +88,20 @@ MODULE_INFO = {
         "v0.4.8: interpret_row 负责组合含义",
         "v0.4.9: interpret_row 每个状态词后加“含义/该关注”，不是定义",
         "v0.4.10: 最新日报.md 直接写完整版；一句话结论移到每个标的末尾（天气解读之后）；build_brief_section 不再调用",
-        "v0.4.14: share_signal/share_chg_5d 来自 04 的 pct 文件；fallback 读 features_today 时两列为空，份额行显示“无份额数据”，不阻断",
+        'v0.4.14: share_signal/share_chg_5d 来自 04 的 pct 文件；fallback 读 features_today 时两列为空，份额行显示无份额数据，不阻断',
+        'v0.4.15: pct() 只用于已乘100的分位列；oi_share 等 0~1 小数必须用 pct_ratio()，混用会印成 0%',
+        'v0.4.15: 动量措辞走 _momentum_phrase，按 ret20 涨跌分语境；不得再一律写雨在加速',
+        'v0.4.15: 量比(今日量比)与量比趋势(除近5日均值)是两个指标，文案必须区分名称',
+        'v0.4.15: 已跌破PutWall时 _buffer_text 输出已破PutWall，不再谎报安全垫',
+        'v0.4.15: B区崩溃价整组数字均属代理标的，归属前置并同时给出本标的现价',
+        'v0.4.15: 远月=次月；A区新增口径行/末月行/全到期合计行，依赖 03 v0.3.6 的 last_*/all_* 列',
+        'v0.4.16: 量比趋势分母改前5日(不含今日)，措辞由较近5日改为较前5日；依赖 04 v0.2.5',
+        'v0.4.16: 份额新增横盘吸筹/横盘派发两类文案，与 04/05b/07 四处同口径',
+        'v0.4.19: 两融信息并入结构标签行(_margin_suffix)，无数据时不显示；措辞用去杠杆不用强平——偿还额含主动还款无法分离被动强平',
+        'v0.4.19: B区两融是本标的自身真实数据，必须标(本标的)与代理加权值分开，不得混进 _weighted 代理计算',
+        'v0.4.19: contested 标签(牵制存疑)——期权结构偏牵制但杠杆资金在撤，由 mech_state_status=buffer_vetoed_by_deleverage 触发',
+        'v0.4.19: _load_structure_map 是白名单，新增 margin_*/mech_deleverage_* 必须显式透传否则日报读不到',
+        'v0.4.20: 一句话资金分歧——份额是滞后5日指标，今日主力净流出或两融去杠杆时必须点出分歧，不得无条件称趋势有资金背书；interpret_row 新增可选 st 参数取结构行两融',
     ],
 }
 
@@ -103,10 +116,29 @@ def fmt(v, n=3):
 
 
 def pct(v):
+    """已是百分数的值（0~100），直接加 %。
+
+    用于 04 的 *_pct 分位列——_pct_of 已经 ×100，这里不能再乘。
+    小数比例（0~1）请用 pct_ratio，勿混用。
+    """
     if v is None or (isinstance(v, float) and pd.isna(v)):
         return "—"
     try:
         return f"{float(v):.0f}%"
+    except Exception:
+        return str(v)
+
+
+def pct_ratio(v, n=1):
+    """小数比例（0~1）转百分比，保留 n 位。
+
+    v0.4.15 新增：oi_share/coverage 等是 0~1 小数，
+    原先误用 pct() 导致 0.4755 被印成 "0%"（少乘 100）。
+    """
+    if v is None or (isinstance(v, float) and pd.isna(v)):
+        return "—"
+    try:
+        return f"{float(v) * 100:.{n}f}%"
     except Exception:
         return str(v)
 
@@ -121,6 +153,20 @@ def _g(r, key, default=np.nan):
 
 
 def _get_direction_tag(row):
+    """取方向标签。v2 分支目前是死代码，保留接口不删。
+
+    ⚠ 已核实（2026-11-14，逐版本 AST 扫描 v0.2.3~v0.2.23）：
+    03_spot_features.py **从未产出** direction_tag_v2 / direction_score_v2 列，
+    也没有 direction_score_v2 函数。CHANGELOG 的 v0.9.2 条目声称新增过，
+    属"设计未落地"（与 far_gex_share_v2 同类）。
+
+    因此即使把 config.display.use_direction_v2 置 true，
+    row.get("direction_tag_v2") 恒为 None → 必然走下方 fallback 读旧列。
+    当前配置为 false，连分支都不进。
+
+    保留而非删除的理由：将来真做 v2 口径时这里是现成接口；
+    删除会触发预检的"删除函数"错误，且需重建。
+    """
     if USE_DIRECTION_V2:
         tag_v2 = row.get("direction_tag_v2") if hasattr(row, "get") else None
         if tag_v2 is not None and not (isinstance(tag_v2, float) and pd.isna(tag_v2)) and str(tag_v2) != "":
@@ -164,11 +210,13 @@ def _compose_term(weather_word: str, plain_word: str) -> str:
     return weather_word
 
 
-def interpret_row(r, is_a_zone: bool = True) -> str:
+def interpret_row(r, is_a_zone: bool = True, st=None) -> str:
     """把一行关键字段翻译成 2-5 句人话。
 
-    每个状态词后括号是“这意味着什么/该关注什么”，不是定义。
+    每个状态词后括号是"这意味着什么/该关注什么"，不是定义。
     v0.4.14：A/B 通用份额背离判语。
+    v0.4.20：st 为该标的结构行（含两融），用于识别"反弹有资金进、
+    但今日资金在撤"的分歧；缺省时行为与旧版完全一致。
     """
     parts = []
 
@@ -215,6 +263,11 @@ def interpret_row(r, is_a_zone: bool = True) -> str:
 
         fq = r.get("far_data_quality", "") if hasattr(r, "get") else ""
         if fq == "low":
+            # v0.4.15: low 有三种成因，不能一律说"持仓太少"。
+            # 远月改为次月后持仓可达 40%，仍判 low 往往是对冲盘集中在近月。
+            _fsh = _g(r, "far_oi_share")
+            _fgsh = _g(r, "far_gex_share")
+            # v0.4.18: 质量只由持仓决定（03 v0.4.0），故 low 必然是持仓薄
             parts.append("远月持仓太少（远虑别当真）")
         elif fq == "medium":
             parts.append("远月持仓中等（远虑可参考）")
@@ -255,9 +308,20 @@ def interpret_row(r, is_a_zone: bool = True) -> str:
             if t.startswith("偏强"):
                 parts.append("方向偏强但份额在减，存在背离")
         elif share_signal == "顺势加仓":
-            parts.append(f"5日份额{share_chg:+.1%}，与价格同向增（趋势有资金背书）")
+            # v0.4.20: 不再无条件说"趋势有资金背书"——若今日资金在撤，
+            # 背书已被削弱，下面 _capital_divergence_note 会补分歧提示。
+            parts.append(f"5日份额{share_chg:+.1%}，反弹中份额在增（近5日有资金进）")
         elif share_signal == "顺势减仓":
             parts.append(f"5日份额{share_chg:+.1%}，与价格同向减（趋势确认偏空）")
+        elif share_signal == "横盘吸筹":
+            parts.append(f"5日份额{share_chg:+.1%}，价格走平但份额在增（横盘吸筹，方向待确认）")
+        elif share_signal == "横盘派发":
+            parts.append(f"5日份额{share_chg:+.1%}，价格走平但份额在减（横盘派发，注意撤离）")
+
+    # v0.4.20: 资金分歧——份额是滞后5日指标，今日主力/两融可能已反向
+    div = _capital_divergence_note(r, st)
+    if div:
+        parts.append(div)
 
     if r.get("cold_start") if hasattr(r, "get") else False:
         parts.append("样本不足60天（分位别当真）")
@@ -265,10 +329,69 @@ def interpret_row(r, is_a_zone: bool = True) -> str:
     return "；".join(parts) + "。"
 
 
+def _capital_divergence_note(r, st=None) -> str:
+    """识别"反弹有资金进、但今日资金在撤"的分歧（v0.4.20）。
+
+    份额变化是**滞后5日**指标：它说的是过去5天有人申购，
+    不代表今天。若今日主力净流出、或两融余额5日在去杠杆，
+    说明反弹正被考验，不能把"顺势加仓"当成资金托底。
+
+    只在份额确实在增（share_chg_5d>0）且出现反向信号时提示；
+    无两融数据时仅凭主力净比判断，不编造。返回空串表示无分歧。
+    """
+    sc = _g(r, "share_chg_5d")
+    if pd.isna(sc) or sc <= 0:
+        return ""
+    signals = []
+    mn = _g(r, "mainnet")            # 今日主力净比（%），负=大资金出
+    chg = _g(r, "chg")               # 今日涨跌（%）
+    if pd.notna(mn) and mn < 0:
+        signals.append(f"今日主力净流出{abs(mn):.2f}%")
+    d5 = None
+    if st is not None:
+        v = st.get("margin_deleverage_5d")
+        if v is not None and pd.notna(v):
+            d5 = float(v)
+    if d5 is not None and d5 < 0:
+        signals.append(f"两融余额5日{d5:+.1%}（杠杆资金在撤）")
+    if not signals:
+        return ""
+    head = "但资金面出现分歧：" + "、".join(signals)
+    if pd.notna(chg) and chg < 0:
+        head += f"，叠加今日下跌{abs(chg):.2f}%"
+    head += "——份额是滞后5日指标，反弹正被考验，别当资金托底"
+    return head
+
+
 def cold_tag(row):
     if row.get("cold_start"):
         return "冷启动(样本%d天)（<60天，分位别当真）" % int(row.get("sample_days", 0))
     return "样本%d天" % int(row.get("sample_days", 0))
+
+
+def _momentum_phrase(md, ret20, ret5):
+    """把 momentum_decay 翻译成随涨跌语境正确的措辞。
+
+    momentum_decay = ret5 - ret20/4，>0 只表示"5日动量强于20日均速"，
+    本身不含涨跌方向。旧文案一律写"雨在加速"，在"20日跌+5日反弹"时
+    语义正好说反（三只标的实测均属此类）。
+
+    v0.4.15：按 20 日趋势方向分语境表述。
+    """
+    if pd.isna(md):
+        return "动量数据不足"
+    base = "短期动量强于20日均速" if md > 0 else "短期动量弱于20日均速"
+    down = pd.notna(ret20) and ret20 < 0
+    up = pd.notna(ret20) and ret20 > 0
+    if down:
+        tail = "跌势放缓" if md > 0 else "跌势加速"
+    elif up:
+        tail = "涨势加速" if md > 0 else "涨势放缓"
+    else:
+        tail = "由平转强" if md > 0 else "由平转弱"
+    if pd.notna(ret5) and pd.notna(ret20) and ret20 < 0 and ret5 > 0:
+        tail += "（5日已转正，属反弹）"
+    return f"{base}，{tail}"
 
 
 def weather_commentary(r):
@@ -366,13 +489,15 @@ def weather_commentary(r):
     md = _g(r, "momentum_decay")
     vt = _g(r, "volratio_trend")
     if pd.notna(md):
-        persist.append("短期动量强于20日均速，雨在加速" if md > 0
-                       else "短期动量弱于20日均速，雨在衰减")
+        persist.append(_momentum_phrase(md, _g(r, "ret20"), _g(r, "ret5")))
     if pd.notna(vt):
+        # v0.4.15: 改称"量比趋势"，与头部"量比"(今日量比)区分。
+        # v0.4.16: 分母改为前5日(不含今日)，措辞同步为"较前5日"。
+        # 二者是不同指标：量比=今日量/5日均量；量比趋势=今日量比/前5日量比均值。
         if vt > 1.2:
-            persist.append(f"量比{vt:.2f}倍，放量")
+            persist.append(f"量比趋势{vt:.2f}倍，较前5日放量")
         elif vt < 0.8:
-            persist.append(f"量比{vt:.2f}倍，缩量")
+            persist.append(f"量比趋势{vt:.2f}倍，较前5日缩量")
 
     # 资金（份额）叙事，v0.4.14
     fund = []
@@ -387,6 +512,10 @@ def weather_commentary(r):
             fund.append(f"5日份额{sc:+.1%}，与价同向增")
         elif ss == "顺势减仓":
             fund.append(f"5日份额{sc:+.1%}，与价同向减")
+        elif ss == "横盘吸筹":
+            fund.append(f"5日份额{sc:+.1%}，价平但份额在增（横盘吸筹）")
+        elif ss == "横盘派发":
+            fund.append(f"5日份额{sc:+.1%}，价平但份额在减（横盘派发）")
         elif ss == "无显著信号":
             fund.append(f"5日份额{sc:+.1%}，变化不显著")
         elif ss == "无份额数据":
@@ -433,12 +562,52 @@ def build_a_section(df, lines, structure_map=None):
         lines.append("  **近忧（近月）**")
         lines.append(f"- 近月ATM IV {fmt(r.get('near_atm_iv'), 4)}（平值预期波动） | Skew {fmt(r.get('near_skew'), 2)}（防跌险贵多少） | PCR {fmt(r.get('near_pcr'), 2)}（看跌÷看涨）")
         lines.append(f"- 距PutWall {fmt(r.get('near_dist_put'), 2)}% | 距CallWall {fmt(r.get('near_dist_call'), 2)}% | {r.get('near_wall_state','—')}（夹在两墙之间=钉区间）")
-        lines.append(f"- 近月GEX {fmt(r.get('near_gex'), 0)}（对冲盘，正=压波动） | OI占比 {pct(r.get('near_oi_share'))}（持仓占比）")
+        lines.append(f"- 近月GEX {fmt(r.get('near_gex'), 0)}（对冲盘，正=压波动） | OI占比 {pct_ratio(r.get('near_oi_share'))}（持仓占比）")
         lines.append("")
         lines.append("  **远虑（远月）**")
         lines.append(f"- 远月ATM IV {fmt(r.get('far_atm_iv'), 4)}（平值预期波动） | Skew {fmt(r.get('far_skew'), 2)}（防跌险贵多少） | PCR {fmt(r.get('far_pcr'), 2)}（看跌÷看涨）")
         lines.append(f"- 距PutWall {fmt(r.get('far_dist_put'), 2)}% | 距CallWall {fmt(r.get('far_dist_call'), 2)}% | {r.get('far_wall_state','—')}（夹在两墙之间=钉区间）")
-        lines.append(f"- 远月GEX {fmt(r.get('far_gex'), 0)}（对冲盘，正=压波动） | OI占比 {pct(r.get('far_oi_share'))}（持仓占比） | 质量 {r.get('far_data_quality','—')}（low=远月持仓少，仅参考）")
+        # v0.4.18: 质量只由持仓决定（03 v0.4.0 起 GEX 不参与），
+        # 故加"仅看持仓"限定，避免与下方 GEX 异常警示并排时读者困惑。
+        lines.append(f"- 远月GEX {fmt(r.get('far_gex'), 0)}（对冲盘，正=压波动） | OI占比 {pct_ratio(r.get('far_oi_share'))}（持仓占比） | 质量 {r.get('far_data_quality','—')}（**仅看持仓厚薄**；GEX 异常另见下方警示，不影响此评级）")
+        lines.append(f"- 口径：近月=首月，远月=次月（共{fmt(r.get('n_expiries'), 0)}个到期月）；两月合计覆盖持仓 {pct_ratio(r.get('near_far_oi_coverage'))}")
+        if str(r.get("far_data_quality", "")) == "low":
+            _fq_why = []
+            _foi = _g(r, "far_oi")
+            _fsh = _g(r, "far_oi_share")
+            _fgsh = _g(r, "far_gex_share")
+            if pd.notna(_foi) and _foi < 1000:
+                _fq_why.append("远月持仓<1000张")
+            if pd.notna(_fsh) and _fsh < 0.15:
+                _fq_why.append(f"持仓占比{pct_ratio(_fsh)}<15%")
+            if _fq_why:
+                lines.append(f"- 质量判low的原因：{'；'.join(_fq_why)}")
+            # v0.4.18: GEX占比自 03 v0.4.0 起不再参与质量判定，
+            # 此处仅说明它为何被排除，避免读者以为漏判。
+            if pd.notna(_fgsh) and abs(_fgsh) < 0.15:
+                lines.append(
+                    f"- 注：GEX占比{pct_ratio(_fgsh)}偏低（对冲盘集中在近月），"
+                    "但该项已不参与质量判定——分母是净额、不是占比"
+                )
+        # v0.4.17: GEX占比口径警示。分母是各到期GEX的"净额"而非绝对值之和，
+        # 近远月符号相反时会正负相消，比值可超100%甚至变号，
+        # 此时它不是"占比"，不能据它判持仓厚薄。实测 510500 达 181.5%。
+        _fgsh2 = _g(r, "far_gex_share")
+        _ngex = _g(r, "near_gex")
+        _fgex = _g(r, "far_gex")
+        if pd.notna(_fgsh2) and abs(_fgsh2) > 1.0:
+            lines.append(
+                f"- ⚠ GEX占比{pct_ratio(_fgsh2)}已超100%：各到期GEX符号相反、"
+                "净额相消使分母偏小，此值不是持仓占比，别据它判厚薄"
+                "（仅提示口径异常，**不影响上方质量评级**）"
+            )
+        elif pd.notna(_ngex) and pd.notna(_fgex) and _ngex * _fgex < 0:
+            lines.append(
+                "- ⚠ 近远月GEX符号相反（一压波动一放大），GEX占比失去占比含义，仅看绝对值"
+                "（仅提示口径异常，**不影响上方质量评级**）"
+            )
+        lines.append(f"- 末月（{r.get('last_expiry_date','—')}）：OI占比 {pct_ratio(r.get('last_oi_share'))} | PCR {fmt(r.get('last_pcr'), 2)} | GEX {fmt(r.get('last_gex'), 0)}（持仓薄，仅备查）")
+        lines.append(f"- 全到期合计：OI {fmt(r.get('all_oi'), 0)} | PCR {fmt(r.get('all_pcr'), 2)} | GEX {fmt(r.get('all_gex'), 0)}（不丢任何持仓）")
         lines.append("")
         lines.append("  **伏笔（背离）**")
         lines.append(f"- 期限差IV {fmt(r.get('term_slope_iv'), 4)}（近月-远月） | Skew {fmt(r.get('term_slope_skew'), 2)} | PCR {fmt(r.get('term_slope_pcr'), 2)} | GEX {fmt(r.get('term_slope_gex'), 0)}")
@@ -459,7 +628,8 @@ def build_a_section(df, lines, structure_map=None):
         lines.append(f"- 持续性：{wc['persist']}")
         lines.append(f"- 资金：{wc['fund']}")
         lines.append("")
-        lines.append(f"> **一句话**：{interpret_row(r, True)}")
+        _st_a = (structure_map or {}).get(str(r.get("code", "")))
+        lines.append(f"> **一句话**：{interpret_row(r, True, _st_a)}")
         _append_structure_line_gloss(r, structure_map, lines)
         _append_crash_line(r, crash_map, lines)
         lines.append("")
@@ -507,7 +677,8 @@ def build_b_section(df, lines, structure_map=None):
         else:
             lines.append(f"- 代理传导：无可用代理")
         lines.append("")
-        lines.append(f"> **一句话**：{interpret_row(r, False)}")
+        _st_b = (structure_map or {}).get(str(r.get("code", "")))
+        lines.append(f"> **一句话**：{interpret_row(r, False, _st_b)}")
         _append_b_structure_line_gloss(r, structure_map, lines)
         _append_b_crash_line(r, crash_map, lines)
         lines.append("")
@@ -543,13 +714,20 @@ def build_structure_section(data_date: str, lines: list):
         return
 
     counts = df["structure_label"].value_counts().to_dict()
-    order = ["A_forward", "B_event", "D_hedge", "E_normal", "C_noise"]
+    # v0.4.17: 补入 F/G/H，原列表漏了 F_share_divergence 导致份额事件不显示计数
+    order = ["A_forward", "B_event", "F_share_divergence", "D_hedge", "E_normal",
+             "H_out_of_scope", "G_no_option", "C_noise"]
     parts = [f"{k} {counts[k]} 个" for k in order if k in counts]
     lines.append("---\n")
     lines.append("## 结构标签汇总（05b，未验证）\n")
     lines.append("> " + " | ".join(parts) + "\n")
     lines.append("> A区标的详情见各标的底部的「结构标签（05b）」行。")
-    lines.append("> B区行业ETF按成分股映射到宽基ETF期权，详情见各标的底部的「结构标签（05b，代理）」行。\n")
+    lines.append("> B区行业ETF按成分股映射到宽基ETF期权，详情见各标的底部的「结构标签（05b，代理）」行。")
+    lines.append("> **标签语义**：C_noise=真无信号或流动性差；G_no_option=无自身期权(数据缺失，非无信号)；"
+                 "H_out_of_scope=有显著份额信号但不在事件验证范围(主动排除，非无信号)。三者不可混读。")
+    lines.append("> **⚠ 样本口径**：本表 F_share_divergence 只收四类背离信号(逆势申购/获利赎回/横盘吸筹/横盘派发)；"
+                 "07 评分卡的 share_divergence 收全部六类(另含顺势加仓/减仓)。"
+                 "两份报告样本量不同是口径差异，不是数据缺失，命中率不可直接对比。\n")
 
 
 def _fmt_signed(v, pct=False):
@@ -583,6 +761,17 @@ def _load_structure_map(data_date: str) -> dict:
             "near_skew_chg_1d": r.get("near_skew_chg_1d"),
             "far_oi_chg_1d": r.get("far_oi_chg_1d"),
         }
+        # v0.4.19: 本映射是白名单式的，新列必须显式透传，否则日报读不到。
+        # 机制状态层（05b v0.1.7）的 mech_* 列在此透传，不改既有字段。
+        for _k in ("mech_regime_label", "mech_amplifier_score",
+                   "mech_buffer_score", "mech_state_status",
+                   "mech_buffer_coverage",
+                   # v0.4.21: 两融接入（05b v0.1.8）
+                   "mech_deleverage_pressure", "mech_margin_level_ratio",
+                   "margin_deleverage_5d", "margin_repay_buy_ratio",
+                   "margin_data_status"):
+            if _k in df.columns:
+                out[str(r.get("code", ""))][_k] = r.get(_k)
     return out
 
 def _append_structure_line(r, structure_map, lines):
@@ -604,7 +793,81 @@ def _append_structure_line(r, structure_map, lines):
         + " | 期限 " + _fmt_signed(st.get("term_slope_iv_chg_1d"), pct=True)
         + " | 近月Skew " + _fmt_signed(st.get("near_skew_chg_1d"))
         + " | 远月OI " + _fmt_signed(st.get("far_oi_chg_1d"))
+        + _mech_suffix(st)
     )
+
+
+# v0.4.19: 机制状态并入既有结构标签行，不新增行、不改锚点。
+_MECH_LABEL_CN = {
+    "buffer": "牵制",
+    "amplify": "放大",
+    "resonance": "疑似共振",
+    "neutral": "中性",
+    "unknown": "数据不足",
+    # v0.4.21: 期权结构偏牵制但杠杆资金在撤离，两股力量相反
+    "contested": "牵制存疑",
+}
+
+
+def _mech_suffix(st: dict) -> str:
+    """机制状态后缀。缺失或未启用时不显示，避免误导。"""
+    lab = st.get("mech_regime_label")
+    if lab is None or (isinstance(lab, float) and pd.isna(lab)) or str(lab) == "":
+        return ""
+    status = str(st.get("mech_state_status", "") or "")
+    if status in ("disabled", "module_unavailable") or status.startswith("error"):
+        return ""
+    cn = _MECH_LABEL_CN.get(str(lab), str(lab))
+    amp = st.get("mech_amplifier_score")
+    buf = st.get("mech_buffer_score")
+    a_s = f"{float(amp):.2f}" if pd.notna(amp) else "—"
+    b_s = f"{float(buf):.2f}" if pd.notna(buf) else "—"
+    out = f" | 机制 {cn}（放大{a_s}/牵制{b_s}）"
+    # resonance 在 homogeneity 缺失时只是暂定，必须标注
+    if status == "homogeneity_unavailable_provisional":
+        out += "⚠暂定(同质化数据未足)"
+    # v0.4.20: 覆盖率<1 说明有分量缺失、评分被剩余分量放大，须标注
+    cov = st.get("mech_buffer_coverage")
+    if cov is not None and pd.notna(cov) and float(cov) < 1.0:
+        out += f"⚠口径不全(牵制项仅覆盖{float(cov):.0%})"
+    if status == "buffer_vetoed_by_deleverage":
+        out += "⚠资金面否决(期权结构压波动但杠杆资金在撤)"
+    out += _margin_suffix(st)
+    return out
+
+
+def _margin_suffix(st: dict) -> str:
+    """两融后缀（v0.4.19）。无数据时不显示，不编造。
+
+    只显示余额5日变化与偿还/买入比；深市无偿还额，该项自动省略。
+    措辞用"去杠杆"不用"强平"——偿还额含主动还款，无法分离被动强平。
+    """
+    d5 = st.get("margin_deleverage_5d")
+    if d5 is None or (isinstance(d5, float) and pd.isna(d5)):
+        return ""
+    try:
+        d5 = float(d5)
+    except Exception:
+        return ""
+    out = f" | 两融 余额5日{d5:+.1%}"
+    if d5 <= -0.10:
+        out += "(快速去杠杆)"
+    elif d5 < 0:
+        out += "(去杠杆)"
+    else:
+        out += "(加杠杆)"
+    rb = st.get("margin_repay_buy_ratio")
+    if rb is not None and pd.notna(rb):
+        out += f" 偿还/买入{float(rb):.2f}"
+        # 阈值取 1.005：显示保留2位，1.0012 会印成 1.00，
+        # 若按 >1.0 判就标"净偿还"，与显示值自相矛盾。
+        if float(rb) >= 1.005:
+            out += "(净偿还)"
+    lv = st.get("mech_margin_level_ratio")
+    if lv is not None and pd.notna(lv):
+        out += f" 余额/估算市值{float(lv):.1%}"
+    return out
+
 
 def _get_proxy_weights() -> dict:
     return {
@@ -669,15 +932,65 @@ def _append_b_structure_line(r, structure_map, lines):
         + " | 加权近月Skew " + _fmt_signed(_weighted("near_skew_chg_1d"))
         + " | 加权远月OI " + _fmt_signed(_weighted("far_oi_chg_1d"))
         + " | 代理明细 " + detail
+        + _mech_proxy_suffix(items_sorted, _weighted,
+                             own_st=structure_map.get(code))
     )
+
+
+def _mech_proxy_suffix(items_sorted, weighted_fn, own_st=None) -> str:
+    """B区机制状态：按代理权重加权，标注为代理值。
+
+    行业ETF无自身期权，机制状态只能由宽基代理推得，
+    故必须标"代理"，不能让读者以为是该标的自身的机制。
+
+    v0.4.21: own_st 是本标的自身的结构行。两融数据是**自身真实数据**
+    （行业ETF自己也在两融名单里），不是代理推得的，
+    故单独显示并标"本标的"，绝不混进代理加权值里。
+    """
+    main_st = items_sorted[0][2] if items_sorted else {}
+    lab = main_st.get("mech_regime_label")
+    if lab is None or (isinstance(lab, float) and pd.isna(lab)) or str(lab) == "":
+        return ""
+    status = str(main_st.get("mech_state_status", "") or "")
+    if status in ("disabled", "module_unavailable") or status.startswith("error"):
+        return ""
+    cn = _MECH_LABEL_CN.get(str(lab), str(lab))
+    amp = weighted_fn("mech_amplifier_score")
+    buf = weighted_fn("mech_buffer_score")
+    a_s = f"{amp:.2f}" if amp is not None else "—"
+    b_s = f"{buf:.2f}" if buf is not None else "—"
+    out = f" | 机制(代理) {cn}（放大{a_s}/牵制{b_s}）"
+    if status == "homogeneity_unavailable_provisional":
+        out += "⚠暂定"
+    # v0.4.20: 代理覆盖率同样按权重加权，<1 须标注
+    cov = weighted_fn("mech_buffer_coverage")
+    if cov is not None and cov < 1.0:
+        out += f"⚠口径不全(牵制项仅覆盖{cov:.0%})"
+    if status == "buffer_vetoed_by_deleverage":
+        out += "⚠资金面否决"
+    # 本标的自身两融（真实数据，非代理）
+    if own_st:
+        ms = _margin_suffix(own_st)
+        if ms:
+            out += ms.replace(" | 两融 ", " | 两融(本标的) ")
+        # 自身去杠杆严重时给提示，但**不否决代理标签**：
+        # 代理机制值来自宽基期权结构，本标的两融是另一口径，
+        # 用自身资金面去改代理标签会混淆归属。故只提示，不改判。
+        dp = own_st.get("mech_deleverage_pressure")
+        if dp is not None and pd.notna(dp) and float(dp) >= 0.60:
+            out += "⚠本标的杠杆资金在撤(代理机制值未含此项)"
+    return out
 
 def _gloss_label(label):
     gloss = {
         "A_forward": "远期布局（远月在动、近月平静，像有人提前在远期下注）",
         "B_event": "事件冲击（近远月一起大幅波动，被同一个事件同时冲击）",
-        "C_noise": "噪音（合约流动性差或数据缺失，指标不可信，别当真）",
+        "C_noise": "噪音（合约流动性差或确实无信号，指标不可信，别当真）",
         "D_hedge": "机械对冲（持仓集中在整数关口，更像做市商/结构化产品的机械对冲，不是方向性观点）",
         "E_normal": "正常（没有明显异常结构）",
+        "F_share_divergence": "份额背离（价格与份额不同向且幅度够，已纳入事件验证）",
+        "G_no_option": "无自身期权（行业ETF天然没有期权数据，不是没信号，只是这条路走不通）",
+        "H_out_of_scope": "信号在验证范围外（有显著份额变化，但按当前口径不纳入事件验证，不等于没信号）",
     }
     return gloss.get(str(label), f"{label}（未知标签）")
 
@@ -771,6 +1084,9 @@ def _append_structure_line_gloss(r, structure_map, lines):
         "近月Skew " + _gloss_skew_chg(st.get("near_skew_chg_1d")),
         "远月OI " + _gloss_oi_chg(st.get("far_oi_chg_1d")),
     ])
+    _ms = _mech_suffix(st).lstrip(" |")
+    if _ms:
+        parts.append(_ms)
     lines.append("- **结构标签（05b）**：" + " | ".join(parts))
 
 def _append_b_structure_line_gloss(r, structure_map, lines):
@@ -816,6 +1132,8 @@ def _append_b_structure_line_gloss(r, structure_map, lines):
         + " | 加权近月Skew " + _gloss_skew_chg(_weighted("near_skew_chg_1d"))
         + " | 加权远月OI " + _gloss_oi_chg(_weighted("far_oi_chg_1d"))
         + " | 代理权重 " + detail
+        + _mech_proxy_suffix(items_sorted, _weighted,
+                             own_st=structure_map.get(code))
     )
 
 def _load_crash_price_map(data_date: str) -> dict:
@@ -866,6 +1184,30 @@ def _load_crash_price_map(data_date: str) -> dict:
         }
     return out
 
+def _buffer_text(info):
+    """安全垫文案。已跌破 PutWall 时不再谎报"安全垫"。
+
+    v0.4.15：崩溃价 = min(PutWall, 次级) × 0.99，不判断现价是否已在墙下方。
+    159915 现价 2.442 已破 PutWall 2.50，却仍显示"+0.7% 安全垫"，
+    方向自相矛盾。现改为显式标注"已破PutWall"，并把距离说明为到下一档。
+    """
+    buf = info.get("buffer")
+    spot = info.get("spot")
+    putwall = info.get("putwall")
+    broke = (spot is not None and putwall is not None and spot < putwall)
+    if buf is None:
+        return "安全垫 —（未知）"
+    if broke:
+        return f"已破PutWall｜距下一档 {buf:.1f}%（不是安全垫，墙已失守）"
+    if buf > 5:
+        status = "安全"
+    elif buf > 2:
+        status = "关注"
+    else:
+        status = "危险"
+    return f"安全垫 {buf:.1f}%（{status}）"
+
+
 def _append_crash_line(r, crash_map, lines):
     if not crash_map:
         return
@@ -873,19 +1215,10 @@ def _append_crash_line(r, crash_map, lines):
     if not info or info.get("crash") is None:
         return
     buf = info.get("buffer")
-    if buf is None:
-        status = "未知"
-    elif buf > 5:
-        status = "安全"
-    elif buf > 2:
-        status = "关注"
-    else:
-        status = "危险"
-    buf_s = f"{buf:.1f}%" if buf is not None else "—"
     second_s = f"{info['second']:.4f}" if info.get("second") else "无"
     lines.append(
         "- **崩溃价 " + f"{info['crash']:.4f}" + "**"
-        + "｜安全垫 " + buf_s + "（" + status + "）"
+        + "｜" + _buffer_text(info)
         + "｜当前价 " + f"{info['spot']:.4f}"
         + "｜PutWall " + f"{info['putwall']:.4f}"
         + "｜次级 " + second_s
@@ -907,20 +1240,16 @@ def _append_b_crash_line(r, crash_map, lines):
     if not main:
         return
     pc, info = main
-    buf = info.get("buffer")
-    if buf is None:
-        status = "未知"
-    elif buf > 5:
-        status = "安全"
-    elif buf > 2:
-        status = "关注"
-    else:
-        status = "危险"
-    buf_s = f"{buf:.1f}%" if buf is not None else "—"
+    # v0.4.15: 归属前置到整组数字，并显式写出本标的自身现价，
+    # 避免"当前价 1.3540"被误读成 159516 自己的价（实为 588000）。
+    own_close = r.get("close")
+    own_s = f"{float(own_close):.4f}" if pd.notna(own_close) else "—"
     lines.append(
-        "- **崩溃价（代理 " + str(pc) + "）" + f"{info['crash']:.4f}"
-        + "**｜安全垫 " + buf_s + "（" + status + "）"
-        + "｜当前价 " + f"{info['spot']:.4f}"
+        "- **崩溃价（代理 " + str(pc) + "，以下均为该代理标的的数，非本标的）"
+        + f"：崩溃价 {info['crash']:.4f}"
+        + "**｜" + _buffer_text(info)
+        + "｜代理现价 " + f"{info['spot']:.4f}"
+        + "｜本标的现价 " + own_s
     )
 
 def _read_latest_report_date() -> Optional[str]:
@@ -1025,9 +1354,25 @@ def run(features_dir: str, data_date: str, output_dir: Optional[str] = None) -> 
     lines.append("| 分位 | 当前值在历史排第几 | 高=贵，低=便宜 |")
     lines.append("| 冷启动 | 样本<60天 | 分位别当真，只看趋势 |")
     lines.append("| 量比 | 今天成交量÷5日均量 | 大=热闹，小=冷清 |")
+    lines.append("| 量比趋势 | 今日量比÷前5日量比均值（不含今日） | >1.2=较前5日放量，与上面的量比是两个指标 |")
+    lines.append("| 动量衰减 | 5日涨幅−20日涨幅÷4 | 正=短期强于20日均速；跌势中为正意味着跌势放缓，不是加速 |")
+    lines.append("| 远月 | 次月合约（不是最远月） | 末月持仓常不足2%，另列末月备查 |")
     lines.append("| 主力净比 | 大单净流入÷成交额 | 正=大资金进，负=大资金出 |")
     lines.append("| 方向分 | 5个现货指标打分 | 正=偏强，负=偏弱，0=中性 |")
     lines.append("| 代理传导 | 用大盘期权旁证行业 | 未验证，只作旁证 |")
+    # v0.4.20: 机制状态五态 + 两融术语（原先只有正文标注、速查表未收录）
+    lines.append("| 机制 牵制 | 期权结构在压波动 | 震荡概率高；但只看期权面，不代表资金面也在托 |")
+    lines.append("| 机制 放大 | 期权结构在助推单边 | 涨跌都可能加速，注意止损 |")
+    lines.append("| 机制 疑似共振 | 多个通道同时偏放大 | ⚠暂定：同质化数据未足，不是完整共振结论 |")
+    lines.append("| 机制 中性 | 两边都不明显 | 没有明确的结构偏向 |")
+    lines.append("| 机制 牵制存疑 | 期权结构说压波动，但杠杆资金在撤 | 两股力量相反，别把牵制当安全垫；评分未改，只是标签降级 |")
+    lines.append("| ⚠资金面否决 | 去杠杆压力≥0.60 时把牵制改判存疑 | 即余额5日跌幅≥9%；与下面\"快速去杠杆\"的10%是两个阈值，别混 |")
+    lines.append("| ⚠口径不全 | 牵制评分有分量缺失 | 剩余分量被重新归一，分数偏高，读时要打折 |")
+    lines.append("| 两融 余额5日 | 融资余额较5个交易日的变化 | 负=去杠杆（借钱买的在撤），≤−10%标快速去杠杆 |")
+    lines.append("| 偿还/买入 | 当日融资偿还额÷买入额 | >1=净偿还（还的比借的多）；深市无偿还额故不显示 |")
+    lines.append("| 余额/估算市值 | 融资余额÷(份额×收盘价) | 杠杆水位参考；分母是估算值非交易所口径，不进评分 |")
+    lines.append("| 去杠杆 ≠ 强平 | 偿还额里混了主动还款 | 分不清被动强平；真强平判据(维持担保比例)已停止披露 |")
+    lines.append("| 两融(本标的) | 行业ETF自身的真实两融数据 | 不是代理推得的，与同行代理机制值是两个口径 |")
 
     out_dir = Path(output_dir) if output_dir else Path(DEFAULT_REPORTS_DIR)
     out_dir.mkdir(parents=True, exist_ok=True)

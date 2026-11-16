@@ -22,7 +22,7 @@ from typing import Dict, List, Optional
 import numpy as np
 import pandas as pd
 
-SCRIPT_VERSION = "0.3.5"
+SCRIPT_VERSION = "0.4.1"
 
 # ============ B区代理权重（硬编码，过渡版，未验证）============
 PROXY_WEIGHTS = {
@@ -52,7 +52,7 @@ ENCODINGS = ["gbk", "gb18030", "utf-8-sig", "utf-8"]
 # ============ MODULE_INFO（update_map.py 读取，勿删）============
 MODULE_INFO = {
     "name": "03_spot_features.py",
-    "version": "0.3.5",
+    "version": "0.4.1",
     "inputs": [
         "data/indicators/indicators_{date}.parquet",
         "data/indicators/iv_skew_{date}.parquet",
@@ -74,8 +74,15 @@ MODULE_INFO = {
         "B区代理传导(proxy_*/PROXY_WEIGHTS硬编码)",
         "NO_PROXY_CODES含518880(黄金不适用)",
         "v0.3.4: 现货池新增 share 列（份额），缺失时 NaN，不阻断",
+        "v0.3.6: 新增 last_*/all_*/mid_oi_share/near_far_oi_coverage/n_expiries，旧列一个不删",
     ],
     "known_pitfalls": [
+        "v0.4.0 口径变更: _quality 移除 GEX占比条件，只看 far_oi/far_oi_share；GEX占比分母是净额非绝对值之和，不适合做质量判据(510500实测181.5%)",
+        "v0.4.0 版本号说明: 分桶改动原编为0.3.6，与历史工程化四期的0.3.6撞号(同指两事)，故升次版号到0.4.0区分；语义变更属破坏性改动",
+        "v0.3.6(本系列) 口径变更: far 由末月改为次月，末月另存 last_*；far_*/term_slope_* 历史值不可直接跨版本比较，须重跑历史",
+        "文档与代码不一致(已核实): CHANGELOG 称 v0.3.5 新增 far_gex_share_v2(绝对值分母)，但 v0.2.19~v0.2.22 代码中均无此字段，勿据文档以为已实现",
+        "v0.3.6: direction_score 持平/缺失记0（原记-1），方向分会变，_vote 为唯一投票入口",
+        "v0.3.6: proxy_gamma_score 只取GEX符号不看量级，各代理同号时恒为±1.00，是设计取舍不是bug",
         "PROXY_WEIGHTS是硬编码主观权重，报告必须标'未验证'",
         "append_history必须按(date, code)去重，同日重跑不重复",
         "_classify_expiry_bucket按标的分别分near/mid/far，不能全局分",
@@ -227,8 +234,20 @@ def _max_pain(g):
 
 
 def _classify_expiry_bucket(df):
+    """按标的分别分桶。
+
+    v0.3.6 口径变更（原 far=末月，中间月全部塞 mid 且日报不展示）：
+    - near = 首月（不变）
+    - far  = 次月（原 mid 的第一个月）；只有 1 个到期月时无 far
+    - mid  = 第 3 个及以后的到期月（仍然计算，供追溯）
+    - last = 末月标记列 is_last_expiry，另在聚合里产出 last_* 字段
+
+    变更原因：末月持仓常不足 2%，导致 far_data_quality 恒为 low、
+    远虑/伏笔建立在极小样本上，而占比最大的次月被完全丢弃。
+    """
     result = df.copy()
     result["expiry_bucket"] = ""
+    result["is_last_expiry"] = False
     for code, g in result.groupby("underlying_code"):
         exps = sorted(g["_expire_date"].dropna().astype(str).unique())
         n = len(exps)
@@ -239,11 +258,12 @@ def _classify_expiry_bucket(df):
         elif n == 2:
             mapping = {exps[0]: "near", exps[1]: "far"}
         else:
-            mapping = {exps[0]: "near", exps[-1]: "far"}
-            for e in exps[1:-1]:
+            mapping = {exps[0]: "near", exps[1]: "far"}
+            for e in exps[2:]:
                 mapping[e] = "mid"
         mask = result["underlying_code"] == code
         result.loc[mask, "expiry_bucket"] = result.loc[mask, "_expire_date"].astype(str).map(mapping)
+        result.loc[mask & (result["_expire_date"].astype(str) == exps[-1]), "is_last_expiry"] = True
     return result
 
 
@@ -315,13 +335,35 @@ def aggregate_option_features(ind, skew, ts):
             row[f"{bucket}_oi"] = float(sub["oi"].sum())
             row[f"{bucket}_n_contracts"] = int(len(sub))
 
+        # v0.3.6: 末月单独聚合（原 far 口径），保证历史可追溯
+        last_sub = g[g.get("is_last_expiry", pd.Series(False, index=g.index)) == True]
+        if not last_sub.empty:
+            l_atm = last_sub[last_sub["moneyness_bucket"] == "atm"]
+            row["last_atm_iv"] = float(l_atm["iv"].mean()) if not l_atm.empty else np.nan
+            l_put = float(last_sub[last_sub["option_type_norm"] == "PUT"]["oi"].sum())
+            l_call = float(last_sub[last_sub["option_type_norm"] == "CALL"]["oi"].sum())
+            row["last_pcr"] = l_put / l_call if l_call > 0 else np.nan
+            row["last_gex"] = float(last_sub["gex_raw"].sum()) if "gex_raw" in last_sub.columns else np.nan
+            row["last_oi"] = float(last_sub["oi"].sum())
+            row["last_expiry_date"] = str(last_sub["_expire_date"].iloc[0])
+        row["n_expiries"] = int(g["_expire_date"].dropna().astype(str).nunique())
+
         total_oi = float(g["oi"].sum())
         total_gex = float(g["gex_raw"].sum()) if "gex_raw" in g.columns else np.nan
-        for b in ["near", "far"]:
+        for b in ["near", "far", "mid", "last"]:
             oi = row.get(f"{b}_oi", np.nan)
             gex = row.get(f"{b}_gex", np.nan)
             row[f"{b}_oi_share"] = oi / total_oi if pd.notna(oi) and total_oi > 0 else np.nan
             row[f"{b}_gex_share"] = gex / total_gex if pd.notna(gex) and pd.notna(total_gex) and abs(total_gex) > 0 else np.nan
+
+        # v0.3.6: 全到期汇总（不丢任何持仓），用于核对分桶覆盖率
+        row["all_oi"] = total_oi
+        row["all_gex"] = total_gex
+        all_put = float(g[g["option_type_norm"] == "PUT"]["oi"].sum())
+        all_call = float(g[g["option_type_norm"] == "CALL"]["oi"].sum())
+        row["all_pcr"] = all_put / all_call if all_call > 0 else np.nan
+        covered = sum(row.get(f"{b}_oi", 0) or 0 for b in ["near", "far"])
+        row["near_far_oi_coverage"] = covered / total_oi if total_oi > 0 else np.nan
 
         row["spot_price"] = spot
         near_sub = g[g["expiry_bucket"] == "near"]
@@ -405,14 +447,23 @@ def compute_divergence(nf):
     df["verdict"] = df.apply(_verdict, axis=1)
 
     def _quality(row):
+        """远月数据质量：只看持仓，不看 GEX 占比。
+
+        v0.4.0 口径变更（经用户确认，方案B）：
+        移除 `abs(far_gex_share) < 0.15 → low` 这一条。
+
+        理由：far_gex_share 的分母是各到期 GEX 的**净额**而非绝对值之和，
+        近远月符号相反时正负相消，比值可超 100%（510500 实测 181.5%）
+        或异常小（588000 1.70%）。它不是"占比"，不适合做质量判据。
+        持仓厚薄由 far_oi / far_oi_share 已能充分反映。
+
+        GEX 占比异常改为在日报单独警示，不参与降级。
+        """
         far_oi = row.get("far_oi", np.nan)
         far_share = row.get("far_oi_share", np.nan)
-        far_gshare = row.get("far_gex_share", np.nan)
         if pd.isna(far_oi) or far_oi < 1000:
             return "low"
         if pd.notna(far_share) and far_share < 0.15:
-            return "low"
-        if pd.notna(far_gshare) and abs(far_gshare) < 0.15:
             return "low"
         if pd.notna(far_share) and far_share >= 0.30:
             return "high"
@@ -452,6 +503,10 @@ def compute_proxy_conduction(weights: Dict[str, float], a_dict: Dict[str, Dict])
     for w, code, f in items:
         wn = w / total_w
         gex = f.get("near_gex")
+        # 设计取舍（v0.3.6 显式说明，不改算法）：
+        # 只取 GEX 符号、不看量级，故各代理同号时 gamma_score 恒为 ±1.00。
+        # 它只回答"压波动还是放大"，不回答"压得多强"；
+        # 不同标的 Gamma 环境相同是预期行为，差异体现在 wall_score。
         gdir = 1.0 if (pd.notna(gex) and gex > 0) else (-1.0 if (pd.notna(gex) and gex < 0) else 0.0)
         gamma_score += wn * gdir
 
@@ -541,14 +596,34 @@ def compute_b_proxy_features(spot, a_feat):
     return pd.DataFrame(rows)
 
 
+def _vote(v):
+    """单项投票：>0 记 +1，<0 记 -1，持平或缺失记 0。
+
+    v0.3.6：原实现 `1 if v>0 else -1` 把持平和缺失都判成看空，
+    导致 ret5=0 的标的白拿一张空头票（如 159516 被打到 -5）。
+    """
+    if v is None:
+        return 0
+    try:
+        f = float(v)
+    except Exception:
+        return 0
+    if pd.isna(f):
+        return 0
+    if f > 0:
+        return 1
+    if f < 0:
+        return -1
+    return 0
+
+
 def direction_score(row):
     s = 0
-    s += 1 if row.get("ret20", 0) > 0 else -1
-    s += 1 if row.get("ret5", 0) > 0 else -1
-    s += 1 if row.get("mainnet", 0) > 0 else -1
-    s += 1 if row.get("ma5dist", 0) > 0 else -1
-    ud = row.get("updays", 0)
-    s += 1 if ud > 0 else (-1 if ud < 0 else 0)
+    s += _vote(row.get("ret20", 0))
+    s += _vote(row.get("ret5", 0))
+    s += _vote(row.get("mainnet", 0))
+    s += _vote(row.get("ma5dist", 0))
+    s += _vote(row.get("updays", 0))
     if s >= 4:
         tag = "偏强"
     elif s >= 2:

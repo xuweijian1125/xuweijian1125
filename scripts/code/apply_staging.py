@@ -120,6 +120,37 @@ def _apply_full_file(current_dir: Path, new_dir: Path) -> None:
             print(f"  [覆盖] {rel}")
 
 
+def _sync_version_back_to_workspace(new_code_dir: Path, bumped: list) -> list:
+    """把发布副本里递增后的版本号回写工作目录 code/。
+
+    只替换 SCRIPT_VERSION 与 MODULE_INFO.version 两处字面量，
+    不整文件覆盖——工作目录可能有尚未发布的改动，不能被盖掉。
+
+    返回成功回写的文件名列表。
+    """
+    import auto_version
+
+    workspace_code = PROJECT_ROOT / "code"
+    done = []
+    for b in bumped:
+        name = b["name"]
+        dst = workspace_code / name
+        if not dst.exists():
+            continue
+        try:
+            text = dst.read_text(encoding="utf-8")
+            new_text = auto_version._replace_script_version(text, b["new"])
+            new_text = auto_version._replace_module_version(new_text, b["new"])
+            if new_text != text:
+                import ast
+                ast.parse(new_text)  # 语法校验后才落盘
+                dst.write_text(new_text, encoding="utf-8")
+                done.append(name)
+        except Exception as e:
+            print(f"  [警告] 回写 {name} 版本号失败（不影响发布）: {e}")
+    return done
+
+
 def main() -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
@@ -198,6 +229,13 @@ def main() -> int:
                 mo = b.get("module_old")
                 extra = f"（MODULE_INFO 原为 {mo}，已对齐）" if mo and mo != b["new"] else ""
                 print(f"    {b['name']}: {b['old']} -> {b['new']}{extra}")
+            # v1.1: 把递增后的版本号回写工作目录 code/。
+            # 根因修复：auto_version 只改发布副本，用户/AI 随后用工作目录
+            # 覆盖发布副本时会把版本号退回旧值（本项目已发生两次）。
+            # 回写后两处同源，单向覆盖不再丢失递增结果。
+            wrote = _sync_version_back_to_workspace(new_dir / "code", bumped)
+            if wrote:
+                print("  [回写工作目录] " + ", ".join(wrote))
         else:
             print("  [版本号] 无需调整（改动未涉及带版本号的业务脚本）")
     except Exception as e:

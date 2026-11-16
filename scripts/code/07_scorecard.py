@@ -30,14 +30,14 @@ from typing import Dict, List, Optional
 import numpy as np
 import pandas as pd
 
-SCRIPT_VERSION = "0.1.2"
+SCRIPT_VERSION = "0.1.4"
 
 HORIZON = 5
 VOL_LOOKBACK = 20
 # ============ MODULE_INFO（update_map.py 读取，勿删）============
 MODULE_INFO = {
     "name": "07_scorecard.py",
-    "version": "0.1.2",
+    "version": "0.1.4",
     "inputs": ["data/features/features_history.parquet"],
     "outputs": [
         "data/scorecard/scorecard_{date}.xlsx",
@@ -59,7 +59,11 @@ MODULE_INFO = {
         "expected 标签由 vol_below/above_median 改为 vol_below/above_baseline"
         "（比较对象是 20 日滚动标准差本身，不是中位数）",
         "v0.1.2: SCRIPT_VERSION 与 MODULE_INFO.version 已统一为 0.1.2",
-        "v0.1.1: score_share 只评逆势申购/获利赎回；顺势加仓/减仓与 direction_tag 重叠，不重复评",
+        "v0.1.3: share_signal 改为 import 04 的 share_signal_of；此处原是第三份复制实现，同样有 ret5==0 落空缺陷",
+        "v0.1.4: score_share 扩至全六类(加顺势加仓/减仓)；原'与direction_tag重叠'理由不成立——direction_tag只看5个现货指标不含份额",
+        "v0.1.4: 本白名单是 05b F白名单的超集(6 vs 4)，两者不再要求相等；F保持背离语义，评分覆盖全部份额信号",
+        "v0.1.3: score_share 白名单纳入横盘吸筹/横盘派发，与 05b 的 F 事件定义同步，否则出了事件却不验证",
+        "v0.1.1: score_share 顺势加仓/减仓与 direction_tag 重叠，不重复评",
         "v0.1.1: share_chg_5d 从 history 的 share 自己算，不依赖 04 的 pct 文件；share 列缺失时降级为“无份额数据”",
         "v0.1.1: share_chg_5d 需要同一 code 至少 6 天 history，冷启动期为 NaN，score_share 输出 0 条",
     ],
@@ -70,6 +74,44 @@ def _num(df: pd.DataFrame, col: str) -> pd.Series:
     if col not in df.columns:
         return pd.Series(np.nan, index=df.index, dtype=float)
     return pd.to_numeric(df[col], errors="coerce")
+
+
+def _load_share_signal_fn():
+    """取 04 的 share_signal_of 作为唯一份额判定入口。
+
+    04 文件名以数字开头不能直接 import，用 importlib 按路径加载。
+    加载失败抛错而非静默降级——评分卡与日报必须同口径。
+    """
+    import importlib.util as _ilu
+    p = Path(__file__).resolve().parent / "04_percentile.py"
+    if not p.exists():
+        raise FileNotFoundError(f"份额判定依赖 04_percentile.py，未找到: {p}")
+    spec = _ilu.spec_from_file_location("_share_signal_src_07", p)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"无法加载 04_percentile.py: {p}")
+    mod = _ilu.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    fn = getattr(mod, "share_signal_of", None)
+    if fn is None:
+        raise AttributeError("04_percentile.py 缺少 share_signal_of，版本不匹配")
+    return fn
+
+
+_SHARE_SIGNAL_FN = _load_share_signal_fn()
+
+
+def _share_signal_shared(row) -> str:
+    """把行传给 04 的判定函数，口径与 04/05b 完全一致。"""
+    def _f(v):
+        try:
+            x = float(v)
+            return x if not np.isnan(x) else np.nan
+        except Exception:
+            return np.nan
+    return _SHARE_SIGNAL_FN({
+        "ret5": _f(row.get("ret5")),
+        "share_chg_5d": _f(row.get("share_chg_5d")),
+    })
 
 
 def prepare(df: pd.DataFrame) -> pd.DataFrame:
@@ -102,24 +144,12 @@ def prepare(df: pd.DataFrame) -> pd.DataFrame:
         df["share_chg_5d"] = df.groupby("code")["share"].transform(_pct_chg5)
 
         def _share_signal_row(row):
-            try:
-                r5v = float(row.get("ret5"))
-                sc = float(row.get("share_chg_5d"))
-            except Exception:
-                return "无份额数据"
-            if np.isnan(r5v) or np.isnan(sc):
-                return "无份额数据"
-            if abs(sc) < 0.03:
-                return "无显著信号"
-            if r5v < 0 and sc > 0:
-                return "逆势申购"
-            if r5v > 0 and sc < 0:
-                return "获利赎回"
-            if r5v > 0 and sc > 0:
-                return "顺势加仓"
-            if r5v < 0 and sc < 0:
-                return "顺势减仓"
-            return "无显著信号"
+            """兼容外壳：保留原函数名，判定统一走 04 的 share_signal_of。
+
+            v0.1.3：此处原是第三份复制实现（04/05b 之外），同样有
+            ret5==0 落空的边界缺陷，会让评分卡与日报口径不一致。
+            """
+            return _share_signal_shared(row)
 
         df["share_signal"] = df.apply(_share_signal_row, axis=1)
     else:
@@ -270,25 +300,40 @@ def score_momentum(df: pd.DataFrame) -> pd.DataFrame:
             })
     return pd.DataFrame(rows)
 
-def score_share(df: pd.DataFrame) -> pd.DataFrame:
-    """份额四象限背离信号评分（v0.1.1）。
+SHARE_SCORE_SIGNALS = ('逆势申购', '获利赎回', '横盘吸筹', '横盘派发',
+                       '顺势加仓', '顺势减仓')
 
-    只评“逆势申购”和“获利赎回”两个背离信号：
+
+def score_share(df: pd.DataFrame) -> pd.DataFrame:
+    '''份额信号评分（v0.1.1 → v0.1.4 全六类覆盖）。
+
+    六类信号与预期方向：
     - 逆势申购：价格跌但份额增 → 预期未来 5 日反弹（fwd_ret > 0）
     - 获利赎回：价格涨但份额减 → 预期未来 5 日回落（fwd_ret < 0）
-    顺势加仓/减仓与 direction_tag 重叠，不重复评。
-    """
+    - 横盘吸筹：价格持平但份额增 → 预期未来 5 日偏强（fwd_ret > 0）
+    - 横盘派发：价格持平但份额减 → 预期未来 5 日偏弱（fwd_ret < 0）
+    - 顺势加仓：价格涨且份额增 → 预期未来 5 日续强（fwd_ret > 0）
+    - 顺势减仓：价格跌且份额减 → 预期未来 5 日续弱（fwd_ret < 0）
+
+    v0.1.4：纳入顺势两类。原先以"与 direction_tag 重叠"为由不评，
+    但该理由不成立——direction_tag 只看 5 个现货指标(ret20/ret5/
+    mainnet/ma5dist/updays)，完全不含份额。实测 512800 银行 +10.57%
+    的份额变化既不进 05b 事件也不进评分，永远不会被检验预测力。
+
+    注意：05b 的 F_share_divergence 仍只收四类背离信号（保持"背离"语义），
+    故本白名单是 F 白名单的超集，两者不再要求相等。
+    '''
     rows = []
     for _, r in df.iterrows():
-        signal = r.get("share_signal", "")
-        fwd = r.get(f"fwd_ret_{HORIZON}d", np.nan)
-        if pd.isna(fwd) or signal not in ("逆势申购", "获利赎回"):
+        signal = r.get('share_signal', '')
+        fwd = r.get(f'fwd_ret_{HORIZON}d', np.nan)
+        if pd.isna(fwd) or signal not in SHARE_SCORE_SIGNALS:
             continue
-        if signal == "逆势申购":
-            expected = "up"
+        if signal in ('逆势申购', '横盘吸筹', '顺势加仓'):
+            expected = 'up'
             hit = fwd > 0
-        else:  # 获利赎回
-            expected = "down"
+        else:  # 获利赎回 / 横盘派发 / 顺势减仓
+            expected = 'down'
             hit = fwd < 0
         rows.append({
             "code": r["code"], "date": r["date"], "share_signal": signal,
@@ -457,7 +502,9 @@ def run(features_dir: str, output_dir: str, data_date: str) -> int:
     md.append("- 命中率显著高于 50% 的维度：说明该判断有持续价值，可以重点看。")
     md.append("- 命中率接近 50% 的维度：说明该判断接近抛硬币，只当描述，不当信号。")
     md.append("- 命中率显著低于 50% 的维度：说明该判断可能反向，或规则定义有问题。")
-    md.append("- share_divergence 只评逆势申购/获利赎回；顺势加仓/减仓与 direction_tag 重叠，不重复评。")
+    md.append("- share_divergence 评全部六类份额信号（逆势申购/获利赎回/横盘吸筹/横盘派发/顺势加仓/顺势减仓）。")
+    md.append("- 顺势两类自 v0.1.4 起纳入：direction_tag 只看现货指标不含份额，原先不评会让份额信号永不被验证。")
+    md.append("- 05b 的 F 事件仍只收四类背离信号，本表范围是它的超集，两者不等属预期。")
     md.append("- 样本 < 20 时，命中率不可信，只看趋势，不下结论。")
 
     md_file = out_path / f"scorecard_summary_{data_date}.md"

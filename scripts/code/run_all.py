@@ -125,6 +125,26 @@ def pause_if_interactive():
         pass
 
 
+def _warn_margin(data_date):
+    """两融数据缺失提醒（只提醒，不阻断）。
+
+    两融由 fetch_margin.py 每天17点自动下载，可能因断网、关机、
+    交易所改版等失败。用户明确要求一键启动时被告知，故在此检查。
+
+    任何异常都吞掉：提醒功能本身绝不能把主流程搞崩。
+    """
+    try:
+        sys.path.insert(0, str(SCRIPT_DIR))
+        from common.margin_check import check_margin_data, format_margin_warning
+        res = check_margin_data(data_date)
+        for line in format_margin_warning(res):
+            print(line)
+        if res.get("status") == "ok":
+            print(f"[OK] 两融数据齐全（沪深 {data_date}）")
+    except Exception as e:
+        print(f"[提示] 两融数据检查未能执行（不影响主流程）: {type(e).__name__}: {e}")
+
+
 def run_one_date(data_date, scripts, log_file):
     """跑一天：00→07，返回 (ok, results)。"""
     results = []
@@ -214,6 +234,11 @@ def main():
             d = ""
         data_date = d or auto_date
     print(f"[OK] 数据日期: {data_date}")
+
+    # 两融数据兜底提醒：自动下载可能因断网/关机/交易所改版失败，
+    # 用户要求一键启动时必须被告知，不能悄悄跑过去。
+    # 只提醒不阻断——两融是增量信息，缺了机制层自动 NaN。
+    _warn_margin(data_date)
 
     skip = {s.strip() for s in args.skip.split(",") if s.strip()}
     scripts = discover_scripts(skip)
