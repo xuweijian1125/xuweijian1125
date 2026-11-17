@@ -326,7 +326,8 @@ def _items(root: Path) -> List[Dict[str, Any]]:
     _n_szse = len(list(_margin_dir.glob("深市两融_*.xlsx"))) if _margin_dir.exists() else 0
     out.append({
         "id": "M6", "name": "去杠杆速度（两融替代观测量）", "phase": "已接入",
-        "intent": "沪深两融余额5日变化率+偿还买入比+杠杆水位；每日17点自动下载。"
+        "intent": "沪深两融余额5日变化率+偿还买入比+杠杆水位；"
+                  "计划任务「每日下载沪深两融数据」次日09:30静默下载（交易所次日开市前公布前一交易日数据）。"
                   "口径边界：这是去杠杆速度，不是强平压力",
         "gate": "需6个交易日两融数据才有5日变化率（当前已满足）",
         "done": _delev_ok,
