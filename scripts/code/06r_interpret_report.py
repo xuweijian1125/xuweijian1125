@@ -39,7 +39,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
-SCRIPT_VERSION = "0.6.0"
+SCRIPT_VERSION = "0.6.1"
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 # v0.1.2：快照运行时 SCRIPT_DIR.parent 会指向 releases/vX/，数据路径须指向真实项目根。
@@ -64,10 +64,13 @@ MODULE_INFO = {
         "data/features/features_pct_{date}.parquet",
         "data/validation/structure_{date}.parquet（经 06._load_structure_map）",
         "data/features/long_history_pct_current.parquet（04b 产出，缺失则观测节降级跳过）",
+        "data/features/pcr_long_history_current.parquet（04c 产出，缺失则观测节降级跳过）",
+        "data/features/pcr_long_history_state.json（04c 记账，跨源偏差/截断等披露字段来源）",
     ],
     "outputs": ["reports/interpret_{date}.md（内部归档）", "最新解读报告.md（根目录）"],
     "key_functions": ["run", "build_verdict_block", "build_stock_section",
-                       "build_appendix", "_verdict_a", "build_long_history_section"],
+                       "build_appendix", "_verdict_a", "build_long_history_section",
+                       "build_long_history_pcr_section"],
     "preserved_features": [
         "判定逻辑全部复用规则层，本脚本零复制判定代码",
         "仅内部自用，不对外发布（合规红线）",
@@ -90,6 +93,21 @@ MODULE_INFO = {
         "（iv_term_spread vs term_near_far 相关仅 −0.4679），禁止混读或相互替代；"
         "rules gate=enabled:false，本节纯观测不进任何判定/投票；"
         "产物缺失（补跑链不含 04b）时优雅降级跳过，不得让整份报告崩",
+        "v0.6.1(2026-12-25): 新增长历史 PCR 分位观测节（批4-C 收口）。"
+        "**只读** 04c 的 pcr_long_history_current.parquet + 同名 state.json，"
+        "跨源偏差/join 覆盖度/contract_map 截断三项披露字段**必须原样转述**"
+        "（04c 的 cross_source_note 末句明写「披露责任在消费端 06r」）；"
+        "★长窗分位**只接观测层、不接判定层**，实测依据存于 "
+        "工作区/批4C_复核补录_G5至G10_20261225.md：①PCR 侧口径兼容"
+        "（重叠期相关 +0.990001、投票语义两轨一致率 100%）；"
+        "②SKEW 侧不兼容（短表投票列 near_skew 与长表 iv_near_skew 相关仅 "
+        "+0.1547、到期桶错位一档、长窗分位永久贴地 4/6 标的=0.0，"
+        "接入即命中 common/option_direction.py:26-28 防范的「永久单边」）；"
+        "③option_direction_score 要求两票同窗才给 A/B 级，单升 PCR 会让 "
+        "grade 恒为 C（consistency=部分），判定层净收益为负；"
+        "④gate 无机械阻断分支（只控本节披露文案），翻它不产生接入效果，"
+        "且 rules.json 位于 data/long_history/config/ 下、改它触发只读红线，"
+        "故 gate 维持 false。**禁止在未修复 skew 桶错位前把长窗分位接进投票链。**",
     ],
 }
 
@@ -1236,6 +1254,258 @@ def build_long_history_section(features_dir, data_date) -> list[str]:
     return L
 
 
+def build_long_history_pcr_section(features_dir, data_date) -> list[str]:
+    """长历史 PCR 分位观测节（只读消费 04c 产物，零判定、零重算）。
+
+    v0.6.1 新增（批4-C 收口）。这一节回答的问题是：「当前 put/call 比
+    在该标的 11 年历史上算高还是低」——市场情绪的分位参照。
+
+    ★为什么只接观测层、不接判定层（实测依据见
+    工作区/批4C_复核补录_G5至G10_20261225.md 的 G1~G9）：
+      - PCR 侧口径与短历史**兼容**：重叠期相关 +0.990001、符号一致 100%，
+        生产投票语义下两轨一致率 100.0%（24 行双侧均出票）；
+      - SKEW 侧**不兼容**：短表投票列 near_skew 与长表 iv_near_skew 相关仅
+        +0.1547、5/6 标的均值符号相反（到期桶整体错位一档）；且长窗 skew
+        分位永久贴地（4/6 标的 = 0.0，交叉表中从不投 bear），接入即命中
+        common/option_direction.py:26-28 明令防范的「永久单边」；
+      - option_direction_score 要求两票同窗才给 A/B 级（背离 → grade D），
+        单升 PCR 会让 skew 留在 20 日短窗（A 区能出票仅 18.7%）而 PCR 用
+        252 日长窗 ⇒ 多数交易日 consistency="部分" ⇒ grade 恒为 C，
+        判定层净收益为负。
+      ⇒ 长窗分位只作观测参照，不进投票链；rules gate 维持 enabled=false
+        在「不接判定」的前提下才是正确状态，故本次**不翻 gate**。
+
+    边界（与 04c 同一套）：
+      - 只读 data/features/pcr_long_history_current.parquet 与同名 state.json
+        （披露字段取自 04c 记账，本脚本不重算、不猜）；
+      - 不重算分位、不重做到期日回退（回退已由 04c 单点应用，
+        这里再算一遍就会出现两套口径，是本项目反复踩过的漂移源）；
+      - 不进任何判定/投票；
+      - 产物缺失（补跑链不含 04c）时优雅降级跳过，绝不让整份报告崩。
+    """
+    import json
+    import pandas as pd
+
+    # 列名照抄 04c 的 PCR_LEVELS，中文标签仅用于展示，不参与任何计算。
+    # 「闸」= near 桶到期日闸（median(dte) < 0.005 → 置 NaN，临期失真）
+    cn = {
+        "near_pcr": "近月 PCR 持仓量（闸内）",
+        "near_pcr_vol": "近月 PCR 成交量（闸内）",
+        "far_pcr": "远月 PCR 持仓量",
+        "far_pcr_vol": "远月 PCR 成交量",
+        "mid_pcr": "中月 PCR 持仓量",
+        "all_pcr": "全到期 PCR 持仓量",
+        "all_pcr_vol": "全到期 PCR 成交量",
+        "pcr_oi": "近月 PCR 持仓量（闸外恒算）",
+        "pcr_vol": "近月 PCR 成交量（闸外恒算）",
+        "term_slope_pcr": "PCR 期限差（近−远）",
+    }
+    order = list(cn.keys())
+    near_feats = ("near_pcr", "near_pcr_vol", "term_slope_pcr")
+
+    L = ["### 附：长历史 PCR 分位（11 年参照）\n"]
+    src = Path(features_dir) / "pcr_long_history_current.parquet"
+    if not src.is_file():
+        L.append(
+            f"> 未找到长历史 PCR 分位产物（`{src.name}`）。长历史是**冻结快照**且不在补跑链内，"
+            "需单独运行 `04c_long_history_pcr.py` 生成。本节跳过，不影响其余章节。\n"
+        )
+        return L
+
+    try:
+        cur = pd.read_parquet(src)
+    except Exception as e:
+        L.append(f"> 长历史 PCR 分位产物读取失败：{type(e).__name__}: {e}。本节跳过。\n")
+        return L
+    if cur.empty:
+        L.append("> 长历史 PCR 分位产物为空表，本节跳过。\n")
+        return L
+
+    cur["code"] = cur["code"].astype(str)
+    cur["feature"] = cur["feature"].astype(str)
+
+    # ---- 04c 记账（★披露义务在消费端，见 state.cross_source_note 末句）----
+    st = {}
+    sp = Path(features_dir) / "pcr_long_history_state.json"
+    if sp.is_file():
+        try:
+            st = json.loads(sp.read_text(encoding="utf-8")) or {}
+        except Exception:
+            st = {}
+    ji = st.get("join_info") or {}
+    ct = st.get("cmap_truncation") or {}
+
+    r0 = cur.iloc[0]
+    lr = st.get("levels_range") or []
+    lr_txt = f"{lr[0]}~{lr[1]}" if len(lr) == 2 else "—"
+    L.append(
+        f"> 数据源：qqday 日行情 × contract_map 合约映射（04c 重建，"
+        f"source_tag=`{r0.get('source_tag', '—')}`）｜11 年日度序列 {lr_txt}、"
+        f"{_lh_num(st.get('levels_trading_days'), 0)} 个交易日、"
+        f"{len(st.get('levels_codes') or [])} 个标的｜"
+        f"判据 rules v{r0.get('rules_version') or '—'}｜生成于 {r0.get('generated_at', '—')}\n"
+    )
+    if r0.get("gate_enabled") is not True:
+        L.append(
+            "> ⚠ **判据 gate 未启用（enabled=false）**：本节是**只读观测层**，"
+            "不参与任何方向判定、不进期权方向投票链。把它当决策依据属于越界使用。\n"
+        )
+
+    # ---- 快照数据日 vs 报告数据日（两者可能不同，必须分开写）----
+    snap_date = str(r0.get("data_date", "—"))
+    if snap_date == str(data_date):
+        tail = "（一致）"
+    else:
+        tail = (f"（**不一致**：长历史 PCR 是冻结快照、不随日链更新，"
+                f"下表数值对应 {snap_date} 而非 {data_date}）")
+    L.append(
+        f"> **快照数据日 = {snap_date}，本报告数据日 = {data_date}**{tail}"
+        f"｜快照内最新交易日 {r0.get('lh_last_date', '—')}\n"
+    )
+
+    # ---- 到期日回退（near 桶与其他桶 asof 不同，必须分列）----
+    asofs = sorted({str(x) for x in cur["asof_date"].dropna().unique()})
+    near_asof = sorted({str(x) for x in
+                        cur.loc[cur["feature"].isin(near_feats), "asof_date"].dropna().unique()})
+    other_asof = sorted({str(x) for x in
+                         cur.loc[~cur["feature"].isin(near_feats), "asof_date"].dropna().unique()})
+    L.append(
+        f"> **到期日回退已应用**：各指标取 ≤ 快照数据日的最近一个非空值。"
+        f"近月桶（含期限差）实际数据日 {('、'.join(near_asof)) or '—'}，"
+        f"其余桶 {('、'.join(other_asof)) or '—'}（全部 asof：{('、'.join(asofs)) or '—'}）。"
+        f"近月合约临期时 PCR 会失真，故 04c 施加到期日闸"
+        f"（median(dte) < 0.005 → 置 NaN），11 年序列内共触发 "
+        f"**{_lh_num(st.get('near_gate_triggered'), 0)}** 次。"
+        "**下表的「当前值」不是数据日当天的值，读的时候请连带 asof 日期一起看。**\n"
+    )
+
+    # ---- ★跨源偏差（04c 记账原文，明确要求由 06r 披露）----
+    csn = st.get("cross_source_note")
+    if csn:
+        L.append(f"> ★ **跨源偏差（04c 记账原文）**：{csn}\n")
+
+    # ---- ★三表 join 覆盖度 ----
+    cov = ji.get("join_coverage_of_qq_pct")
+    if cov is not None:
+        L.append(
+            f"> ★ **重建覆盖度**：三表 join 命中 qqday 全市场行情行的 "
+            f"**{_lh_num(cov, 2)}%**（{_lh_num(ji.get('join_rows'), 0)} / "
+            f"{_lh_num(ji.get('qq_rows'), 0)} 行）。未匹配的 "
+            f"{_lh_num(ji.get('qq_rows_unmatched'), 0)} 行主体是**非目标标的**合约"
+            f"（本次只重建 6 个 ETF 期权标的，映射表内另有 "
+            f"{_lh_num(ji.get('cm_rows_dropped'), 0)} 个非目标合约被排除），"
+            "**不是数据丢失**。\n"
+        )
+
+    # ---- ★contract_map 时间截断（已知缺口，未修复）----
+    if ct.get("truncated"):
+        aff = ct.get("affected_dates") or []
+        uc = [str(x) for x in (ct.get("unmatched_contracts") or [])[:8]]
+        span = f"（{aff[0]}~{aff[-1]}）" if aff else ""
+        L.append(
+            f"> ⚠ **contract_map 存在时间截断（已知缺口，尚未修复）**：映射表停在 "
+            f"`{ct.get('cm_last_seen_max', '—')}`，而 qqday 行情到 "
+            f"`{ct.get('qq_date_max', '—')}`。截断日后有 "
+            f"**{_lh_num(ct.get('n_unmatched_contracts'), 0)}** 个新上市合约有行情无映射"
+            f"（{'、'.join(uc)}），inner merge 已丢弃 "
+            f"**{_lh_num(ct.get('qq_rows_unmatched_after_cutoff'), 0)}** 行（不猜不补），"
+            f"影响末端 {len(aff)} 个交易日{span}。"
+            "**故近月末端的 PCR 可能系统性偏低（少了新合约的贡献）**，"
+            "修复须重跑映射抓取后重算 04c。\n"
+        )
+
+    # ---- 与短历史 / 与上一节 IV 的口径关系 ----
+    L.append(
+        "> ★ **本节与短历史 PCR 口径兼容，但长窗 skew 不可用，故本节只有 PCR。**"
+        "实测（重叠期 33 个交易日）：长窗 `near_pcr` 与短表 `near_pcr` 相关 "
+        "**+0.990001**、符号一致 100%、平均绝对相对偏差 1.17%；生产投票语义下"
+        "两轨一致率 **100.0%**（24 行双侧均出票）。"
+        "但长窗 skew 与短表投票列 `near_skew` 相关仅 **+0.1547**（到期桶错位一档）、"
+        "且分位永久贴地 ⇒ **skew 的长窗版本在口径修复前不得进任何判定**。"
+        "分位后缀 `_lpct_*` 与短历史 `_pct_*` 仍不可互换（窗口长度不同：252/504/全历史 vs 20 日）。\n"
+    )
+
+    # ---- 覆盖标的披露 ----
+    codes = sorted(cur["code"].unique().tolist())
+    outside = [c for c in codes if c not in A_CODES]
+    L.append(f"> 覆盖标的 {len(codes)} 个：{'、'.join(codes)}。")
+    if outside:
+        L.append(
+            f"> 其中 {'、'.join(outside)} 不在本报告 A 区清单（A_CODES，{len(A_CODES)} 个）内，"
+            "长历史有数据但正文 A/B 区未覆盖，此处如实列出、不并入任何计数。\n"
+        )
+    else:
+        L.append("")
+
+    # ---- 逐标的具体表 ----
+    n_unavail = int((~cur["available"].astype(bool)).sum())
+    for code in codes:
+        sub = cur[cur["code"] == code]
+        if sub.empty:
+            continue
+        sr = sub.iloc[0]
+        L.append(f"#### {code}\n")
+        L.append(
+            f"- 长历史可用交易日（≤ 快照数据日）：**{_lh_num(sr.get('n_days_le_data_date'), 0)}** 天"
+            f"｜长历史样本 **{_lh_num(sr.get('lh_sample_days'), 0)}** 天"
+            f"｜冷启动门槛 60 天：{'未过' if bool(sr.get('lh_cold_start')) else '已过'}"
+        )
+        L.append("| 指标 | 值（asof） | 数据日 | 252日分位 | 504日分位 | 全历史分位 | 窗口有效样本 | 回退滞后 |")
+        L.append("|---|---|---|---|---|---|---|---|")
+        for feat in order:
+            row = sub[sub["feature"] == feat]
+            label = cn.get(feat, feat)
+            if row.empty:
+                L.append(f"| {label} | — | — | — | — | — | — | — |")
+                continue
+            r = row.iloc[0]
+            if not bool(r.get("available")):
+                why = r.get("unavailable_reason") or "无可用值"
+                L.append(f"| {label} | — | — | — | — | — | — | 缺（{why}） |")
+                continue
+            valid = (f"{_lh_num(r.get('n_valid_252'), 0)}/"
+                     f"{_lh_num(r.get('n_valid_504'), 0)}/{_lh_num(r.get('n_valid_all'), 0)}")
+            L.append(
+                f"| {label} | {_lh_num(r.get('value'))} | {r.get('asof_date', '—')} "
+                f"| {_lh_pct(r.get('lpct_252'))} | {_lh_pct(r.get('lpct_504'))} "
+                f"| {_lh_pct(r.get('lpct_all'))} | {valid} "
+                f"| {_lh_num(r.get('lag_trading_days'), 0)} 日 |"
+            )
+        L.append("")
+
+    # ---- 读法说明 ----
+    L.append(
+        "> **怎么读这张表**：PCR = put 数 ÷ call 数（持仓量口径用 oi、成交量口径用 vol）。"
+        "分位 = 该标的自身历史上**低于**当前值的交易日占比 ×100："
+        "80 表示比历史上 80% 的日子都高，20 表示比 80% 的日子都低。"
+        "三档窗口：252 日≈一年、504 日≈两年、全历史＝该标的自上市以来"
+        "（起点不同：510050 自 2015-02、588000 自 2023-06，故样本 861~2884 天不等）。\n"
+    )
+    L.append(
+        "> **「闸内」与「闸外」的区别**：`near_pcr`/`near_pcr_vol` 施加了到期日闸"
+        "（近月合约 median(dte) < 0.005 时置 NaN，避免临期失真）；"
+        "`pcr_oi`/`pcr_vol` 是同一公式的**闸外恒算**版本，临期日仍有值。"
+        "两者在闸未触发时数值相同、触发时只有闸外版本有数——"
+        "对照这两行即可判断当前近月值是否受临期效应影响。\n"
+    )
+    L.append(
+        "> **可信度看「窗口有效样本」不看天数**：格式为 252窗/504窗/全历史窗内的非空值个数。"
+        "算法硬门槛是**至少 10 个有效值**，不足则该格分位为空（显示「—」）而非记 0。\n"
+    )
+    if n_unavail:
+        reasons = cur.loc[~cur["available"].astype(bool), "unavailable_reason"].value_counts().to_dict()
+        detail = "；".join(f"{k} {v} 格" for k, v in reasons.items())
+        L.append(f"> 本次有 **{n_unavail}** 格无值（{detail}）。已如实留空，未做任何填充或插值。\n")
+    L.append(
+        "> **边界**：本节数值**未经任何方向性验证**，不构成买卖依据。"
+        "「PCR 高低 ↔ 市场情绪」是市场通行的解读惯例，本系统**未做实证检验**；"
+        "长历史判据（`iv_history_rules.json`）已 sealed、gate 未启用，"
+        "若要让它参与判定，须先完成有效性检验并经用户单独批准。\n"
+    )
+
+    return L
+
+
 def compare_with_06(today, structure_map, m06, data_date) -> int:
     """与 06 内旧函数逐项比对（迁移后应完全一致）。"""
     from common.mechanism_state import collect_signals_for
@@ -1300,6 +1570,7 @@ def run(features_dir: str, data_date: str, output_dir: Optional[str] = None,
     L.extend(build_market_summary(today, structure_map))
     L.extend(build_signal_tracking_section(feat, data_date))
     L.extend(build_long_history_section(feat, data_date))
+    L.extend(build_long_history_pcr_section(feat, data_date))
     L.extend(build_appendix(today, structure_map, n_total, n_cold, sample_max))
 
     content = "\n".join(L)
