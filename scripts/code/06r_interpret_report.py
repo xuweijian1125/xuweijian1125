@@ -39,7 +39,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
-SCRIPT_VERSION = "0.5.0"
+SCRIPT_VERSION = "0.6.0"
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 # v0.1.2：快照运行时 SCRIPT_DIR.parent 会指向 releases/vX/，数据路径须指向真实项目根。
@@ -63,10 +63,11 @@ MODULE_INFO = {
     "inputs": [
         "data/features/features_pct_{date}.parquet",
         "data/validation/structure_{date}.parquet（经 06._load_structure_map）",
+        "data/features/long_history_pct_current.parquet（04b 产出，缺失则观测节降级跳过）",
     ],
     "outputs": ["reports/interpret_{date}.md（内部归档）", "最新解读报告.md（根目录）"],
     "key_functions": ["run", "build_verdict_block", "build_stock_section",
-                       "build_appendix", "_verdict_a"],
+                       "build_appendix", "_verdict_a", "build_long_history_section"],
     "preserved_features": [
         "判定逻辑全部复用规则层，本脚本零复制判定代码",
         "仅内部自用，不对外发布（合规红线）",
@@ -82,6 +83,13 @@ MODULE_INFO = {
         "v0.5.0(2026-12-24): 因果检验能力线整体移除，系统以解读市场情绪为方向。"
         "凡涉及机制驱动力的措辞一律标注「未经实证验证的机制假设」，"
         "禁止重新引入检验编号、样本需求、效应值等因果口径",
+        "v0.6.0(2026-12-25): 新增长历史 IV 分位观测节（批3 接线）。"
+        "**只读** 04b 的 long_history_pct_current.parquet，到期日回退已由 04b 单点应用，"
+        "本脚本禁止重算分位或重做回退（曾有多处各存一份口径导致漂移的教训）；"
+        "长历史分位后缀 _lpct_* 与短历史 _pct_* **口径已实测证伪不可互换**"
+        "（iv_term_spread vs term_near_far 相关仅 −0.4679），禁止混读或相互替代；"
+        "rules gate=enabled:false，本节纯观测不进任何判定/投票；"
+        "产物缺失（补跑链不含 04b）时优雅降级跳过，不得让整份报告崩",
     ],
 }
 
@@ -993,6 +1001,241 @@ def build_signal_tracking_section(features_dir, data_date) -> list[str]:
     return L
 
 
+# ---- 长历史（11 年）IV 分位观测节（v0.6.0 新增，批3 接线）----
+
+# 列名照抄 04b 的 LH_LEVELS，中文标签仅用于展示，不参与任何计算
+LH_FEATURE_CN = {
+    "iv_near_atm": "近月 ATM 隐波",
+    "iv_far_atm": "远月 ATM 隐波",
+    "iv_mid_atm": "中月 ATM 隐波",
+    "iv_term_spread": "期限利差（远−近）",
+    "iv_hv_ratio_near": "近月 IV/HV 比",
+    "iv_near_skew": "近月偏度",
+    "iv_far_skew": "远月偏度",
+    "rr25_near": "近月 25Δ 风险逆转",
+    "rr25_far": "远月 25Δ 风险逆转",
+    "rr_term": "风险逆转期限差",
+}
+LH_FEATURE_ORDER = list(LH_FEATURE_CN.keys())
+
+
+def _lh_num(v, nd=4):
+    """数值格式化：NaN 一律显示「—」，绝不用 0 占位（缺失不冒充）。"""
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return "—"
+    if f != f:  # NaN
+        return "—"
+    return f"{f:.{nd}f}"
+
+
+def _lh_pct(v, nd=1):
+    """分位格式化：0~100，NaN 显示「—」。"""
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return "—"
+    if f != f:
+        return "—"
+    return f"{f:.{nd}f}"
+
+
+def _short_pct_stats(features_dir, data_date):
+    """实时统计短历史分位的可得性，用于与长历史对照。
+
+    ★刻意现场计算而非写死数字：cold_start 比例与 sample_days 会随日链
+    推进逐日变化，写死会让报告在某天开始说谎。取不到就返回 None，
+    调用方据此省略对照行，不猜。
+    """
+    import pandas as pd
+    try:
+        p = Path(features_dir) / f"features_pct_{data_date}.parquet"
+        if not p.is_file():
+            return None
+        df = pd.read_parquet(p)
+        if df.empty:
+            return None
+        main_cols = [c for c in df.columns
+                     if c.endswith("_pct") and not c.endswith(tuple(f"_pct_{w}" for w in (60, 120, 252)))]
+        n_cell = len(df) * len(main_cols) if main_cols else 0
+        n_ok = int(df[main_cols].notna().sum().sum()) if main_cols else 0
+        return {
+            "n_rows": int(len(df)),
+            "n_cold": int(df["cold_start"].sum()) if "cold_start" in df.columns else None,
+            "sample_max": int(df["sample_days"].max()) if "sample_days" in df.columns else None,
+            "pct_cells": n_cell,
+            "pct_ok": n_ok,
+            "pct_rate": (n_ok / n_cell * 100.0) if n_cell else None,
+        }
+    except Exception:
+        return None
+
+
+def build_long_history_section(features_dir, data_date) -> list[str]:
+    """长历史 IV 分位观测节（只读消费 04b 产物，零判定、零重算）。
+
+    这一节回答的问题是：「当前隐波水平在该标的 11 年历史上算高还是低」。
+    短历史只有 34 个交易日，04 的 252 日主窗**结构性算不出来**，
+    这个问题在批3 接线前无法回答。
+
+    边界（与 04b 同一套，逐条对应 long_history/README §四）：
+      - 只读 data/features/long_history_pct_current.parquet；
+      - **不在本脚本重算分位、不重做到期日回退**——回退已由 04b 单点应用，
+        这里再算一遍就会出现两套口径，是本项目反复踩过的漂移源；
+      - 不进任何判定/投票，rules gate=enabled:false 期间纯观测；
+      - 产物缺失（补跑链不含 04b）时优雅降级，绝不让整份报告崩。
+    """
+    import pandas as pd
+
+    L = ["### 附：长历史 IV 分位（11 年参照）\n"]
+    src = Path(features_dir) / "long_history_pct_current.parquet"
+    if not src.is_file():
+        L.append(
+            f"> 未找到长历史分位产物（`{src.name}`）。长历史是**冻结快照**且不在补跑链内，"
+            "需单独运行 `04b_long_history_percentile.py` 生成。本节跳过，不影响其余章节。\n"
+        )
+        return L
+
+    try:
+        cur = pd.read_parquet(src)
+    except Exception as e:
+        L.append(f"> 长历史分位产物读取失败：{type(e).__name__}: {e}。本节跳过。\n")
+        return L
+    if cur.empty:
+        L.append("> 长历史分位产物为空表，本节跳过。\n")
+        return L
+
+    cur["code"] = cur["code"].astype(str)
+    cur["feature"] = cur["feature"].astype(str)
+
+    # ---- 元信息与诚实披露 ----
+    r0 = cur.iloc[0]
+    gate = r0.get("gate_enabled")
+    L.append(
+        f"> 数据源：`long_history/features/iv_term_long_by_code.parquet`"
+        f"（11 年逐日聚合，6 个 ETF 期权标的）｜"
+        f"判据 rules v{r0.get('rules_version') or '—'}"
+        f"｜生成于 {r0.get('generated_at', '—')}\n"
+    )
+    if gate is not True:
+        L.append(
+            "> ⚠ **判据 gate 未启用（enabled=false）**：本节是**只读观测层**，"
+            "不参与任何方向判定、不进期权方向投票链。把它当决策依据属于越界使用。\n"
+        )
+
+    asofs = sorted({str(x) for x in cur["asof_date"].dropna().unique()})
+    lags_cal = sorted({int(x) for x in pd.to_numeric(cur["snapshot_lag_cal_days"], errors="coerce").dropna().unique()})
+    L.append(
+        f"> **数据日 = {data_date}，但长历史是冻结快照**：快照内最新交易日 "
+        f"{r0.get('lh_last_date', '—')}，相对数据日滞后 "
+        f"{('、'.join(str(x) for x in lags_cal) + ' 个日历日') if lags_cal else '—'}"
+        f"（长历史无重建脚本在位，不会随日链自动更新）。\n"
+    )
+    L.append(
+        f"> **到期日回退已应用**：各指标取 ≤ 数据日的最近一个非空值，实际数据日 "
+        f"{('、'.join(asofs)) if asofs else '—'}。"
+        "近月合约在到期日附近会缺失或失真（临期隐波飙升），故必须回退——"
+        "**下表的「当前值」不是数据日当天的值，读的时候请连带 asof 日期一起看。**\n"
+    )
+
+    # ---- 与短历史对照（实时计算，不写死）----
+    ss = _short_pct_stats(features_dir, data_date)
+    if ss:
+        L.append(
+            f"> **为什么需要这一节**：短历史分位表当日 {ss['n_rows']} 行，"
+            f"冷启动 {('—' if ss['n_cold'] is None else str(ss['n_cold']))}/{ss['n_rows']}，"
+            f"样本最多 **{('—' if ss['sample_max'] is None else str(ss['sample_max']))} 个交易日**"
+            f"——而 04 的主分位窗口是 **252 日**，样本不足导致主分位列仅 "
+            f"{('—' if ss['pct_rate'] is None else format(ss['pct_rate'], '.1f') + '%')} "
+            f"非空（{ss['pct_ok']}/{ss['pct_cells']} 格）。"
+            "长历史提供 863~2883 个交易日的真实窗口，"
+            "使「当前隐波在该标的历史上处于什么位置」第一次可算。\n"
+        )
+
+    # ---- 口径不可互换警告（实测证伪数据）----
+    L.append(
+        "> ★ **长历史分位（`_lpct_*`）与短历史分位（`_pct_*`）口径不可互换。**"
+        "两者曾尝试拼接，实测证伪：长表 `iv_term_spread`（定义＝远月−近月）与短表 "
+        "`term_near_far` 相关系数仅 **−0.4679**；`iv_near_atm` 与短表 `atm_iv` 存在系统偏 "
+        "**+0.02095**（最大差 0.15670）；`iv_near_skew` 与 `skew_near` 最大差 **1.21267**。"
+        "根因是近月桶定义与临期处理不同。**本节数值只能与本节自己的历史比，"
+        "不能与正文 A/B 区的短历史分位混读或相互替代。**\n"
+    )
+
+    # ---- 覆盖标的披露 ----
+    codes = sorted(cur["code"].unique().tolist())
+    outside = [c for c in codes if c not in A_CODES]
+    L.append(f"> 覆盖标的 {len(codes)} 个：{'、'.join(codes)}。")
+    if outside:
+        L.append(
+            f"> 其中 {'、'.join(outside)} 不在本报告 A 区清单（A_CODES，{len(A_CODES)} 个）内，"
+            "长历史有数据但正文 A/B 区未覆盖，此处如实列出、不并入任何计数。\n"
+        )
+    else:
+        L.append("")
+
+    # ---- 逐标的具体表 ----
+    n_unavail = int((~cur["available"].astype(bool)).sum())
+    for code in codes:
+        sub = cur[cur["code"] == code]
+        if sub.empty:
+            continue
+        sr = sub.iloc[0]
+        n_days = sr.get("n_days_le_data_date")
+        L.append(f"#### {code}\n")
+        L.append(
+            f"- 长历史可用交易日（≤ 数据日）：**{_lh_num(n_days, 0)}** 天"
+            f"｜冷启动门槛 60 天：{'未过' if bool(sr.get('lh_cold_start')) else '已过'}"
+        )
+        L.append("| 指标 | 值（asof） | 数据日 | 252日分位 | 504日分位 | 全历史分位 | 窗口有效样本 | 回退滞后 |")
+        L.append("|---|---|---|---|---|---|---|---|")
+        for feat in LH_FEATURE_ORDER:
+            row = sub[sub["feature"] == feat]
+            cn = LH_FEATURE_CN.get(feat, feat)
+            if row.empty:
+                L.append(f"| {cn} | — | — | — | — | — | — | — |")
+                continue
+            r = row.iloc[0]
+            if not bool(r.get("available")):
+                why = r.get("unavailable_reason") or "无可用值"
+                L.append(f"| {cn} | — | — | — | — | — | — | 缺（{why}） |")
+                continue
+            valid = f"{_lh_num(r.get('n_valid_252'), 0)}/{_lh_num(r.get('n_valid_504'), 0)}/{_lh_num(r.get('n_valid_all'), 0)}"
+            L.append(
+                f"| {cn} | {_lh_num(r.get('value'))} | {r.get('asof_date', '—')} "
+                f"| {_lh_pct(r.get('lpct_252'))} | {_lh_pct(r.get('lpct_504'))} "
+                f"| {_lh_pct(r.get('lpct_all'))} | {valid} "
+                f"| {_lh_num(r.get('lag_trading_days'), 0)} 日 |"
+            )
+        L.append("")
+
+    # ---- 读法说明 ----
+    L.append(
+        "> **怎么读这张表**：分位 = 该标的自身历史上**低于**当前值的交易日占比 ×100。"
+        "80 表示比历史上 80% 的日子都高，20 表示比 80% 的日子都低。"
+        "三档窗口含义：252 日≈一年（与短历史主窗同长度但样本充足）、504 日≈两年、"
+        "全历史＝该标的自上市以来（各标的起点不同：510050 自 2015-02、588000 自 2023-06）。\n"
+    )
+    L.append(
+        "> **可信度看「窗口有效样本」不看天数**：格式为 252窗/504窗/全历史窗内的非空值个数。"
+        "算法硬门槛是**至少 10 个有效值**，不足则该格分位为空（显示「—」）而非记 0。"
+        "长历史里近月桶有 4.9~5.6% 的天然缺失（到期日附近），"
+        "所以有效样本数会略小于窗口长度，这是正常的。\n"
+    )
+    if n_unavail:
+        reasons = cur.loc[~cur["available"].astype(bool), "unavailable_reason"].value_counts().to_dict()
+        detail = "；".join(f"{k} {v} 格" for k, v in reasons.items())
+        L.append(f"> 本次有 **{n_unavail}** 格无值（{detail}）。已如实留空，未做任何填充或插值。\n")
+    L.append(
+        "> **边界**：本节数值**未经任何方向性验证**，不构成买卖依据。"
+        "长历史判据（`iv_history_rules.json`）已 sealed，gate 未启用；"
+        "若要让它参与判定，须先完成有效性检验并经用户单独批准。\n"
+    )
+
+    return L
+
+
 def compare_with_06(today, structure_map, m06, data_date) -> int:
     """与 06 内旧函数逐项比对（迁移后应完全一致）。"""
     from common.mechanism_state import collect_signals_for
@@ -1056,6 +1299,7 @@ def run(features_dir: str, data_date: str, output_dir: Optional[str] = None,
     L.extend(build_b_section(today, structure_map))
     L.extend(build_market_summary(today, structure_map))
     L.extend(build_signal_tracking_section(feat, data_date))
+    L.extend(build_long_history_section(feat, data_date))
     L.extend(build_appendix(today, structure_map, n_total, n_cold, sample_max))
 
     content = "\n".join(L)

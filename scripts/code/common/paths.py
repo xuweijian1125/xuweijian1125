@@ -74,6 +74,54 @@ def get_margin_dir() -> Path:
         print("       可在 config/settings.json 的 mechanism.margin_dir 中指定实际位置。")
     return fallback
 
+# ---- 长历史数据目录（2026-12-25 批3 接线：data/long_history 只读资产）----
+
+LONG_HISTORY_SUBPATH = ("data", "long_history")
+
+
+def get_long_history_dir() -> Path:
+    """定位长历史（11 年 IV 序列）目录，按优先级取第一个有效来源。
+
+    优先级：
+      1. 环境变量 OPTION_LONG_HISTORY_DIR（便于临时切换/测试）
+      2. 候选根 + 向上探测（与 get_margin_dir 同范式）：
+         候选根依次试 OPTION_PROJECT_ROOT、本模块 PROJECT_ROOT，
+         对每个根先看其下 data/long_history 是否存在，再沿祖先向上探测。
+         ★为什么必须探测：本模块 PROJECT_ROOT 由 __file__ 推算，发布副本
+           运行时指向 releases/<版本>/，而实测该目录下只有 data/rates、
+           没有 data/long_history；OPTION_PROJECT_ROOT 也可能被设成副本根。
+           向上探测能让 releases/<版本> → releases → scripts 命中真实数据，
+           对「发布副本运行」和「env 误设」两种场景都成立。
+      3. 兜底：OPTION_PROJECT_ROOT（无则 PROJECT_ROOT）/ data / long_history，
+         即使不存在也返回该标准路径，由调用方决定降级。
+
+    刻意不抛异常、也不建目录：与 get_margin_dir 同口径——本函数会被脚本
+    模块顶层调用，且长历史按 README §四.2 是**只读资产**，任何情况下都
+    不应由路径解析函数去创建或写入它。is_dir() 仅做只读存在性判断。
+    """
+    env = os.environ.get("OPTION_LONG_HISTORY_DIR", "").strip()
+    if env:
+        return Path(env)
+
+    root_env = os.environ.get("OPTION_PROJECT_ROOT", "").strip()
+    roots = []
+    if root_env:
+        roots.append(Path(root_env))
+    roots.append(PROJECT_ROOT)
+
+    for r in roots:
+        cand = r.joinpath(*LONG_HISTORY_SUBPATH)
+        if cand.is_dir():
+            return cand
+        for anc in r.parents:
+            cand2 = anc.joinpath(*LONG_HISTORY_SUBPATH)
+            if cand2.is_dir():
+                return cand2
+
+    base = Path(root_env) if root_env else PROJECT_ROOT
+    return base.joinpath(*LONG_HISTORY_SUBPATH)
+
+
 # ---- 报告输出目录（2026-12-24 迁移：给人看的报告统一落到「日报」文件夹）----
 
 REPORT_ROOT_NAME = "日报"

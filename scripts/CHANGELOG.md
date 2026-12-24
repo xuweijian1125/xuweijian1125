@@ -1,9 +1,30 @@
 # 期权观测系统 · 迭代日志
 
-> 最后更新：2026-12-24
-> 当前版本：**v0.3.40**（情绪链两列恒空修复：term_near_far + skew_near）｜00 v0.2.7 / 02 v0.3.9 / 03 v0.4.16 / 04 v0.2.9 / 05 v0.2.3 / 05b v0.1.13 / 06 v0.6.20 / 06b v0.4.13 / 06r v0.5.0 / 07 v0.1.16
-> 数据状态：34 个交易日（2026-11-09 起，最新 2026-12-24），6 标的；利率真实性 100%（34/34）
+> 最后更新：2026-12-25
+> 当前版本：**v0.3.41**（批3 长历史 IV 分位接线：04b 观测层 + 06r 长历史节 + paths 探测）｜00 v0.2.7 / 02 v0.3.9 / 03 v0.4.16 / 04 v0.2.9 / **04b v0.1.0（新）** / 05 v0.2.3 / 05b v0.1.13 / 06 v0.6.20 / 06b v0.4.13 / **06r v0.6.0** / 07 v0.1.16
+> 数据状态：短历史 34 个交易日（2026-11-09 起，最新 2026-12-24），6 标的；利率真实性 100%（34/34）；长历史观测层 20150209→20261222（2883 交易日，冻结快照，asof 20261222）
 > 数据新鲜度由「下载两融.bat / 下载指数权重.bat / 09:30定时任务」负责；「一键运行.bat」只消费缓存出报告
+
+## 批3 长历史 IV 分位观测层接线（2026-12-25，v0.3.41）
+
+来源：用户批准「批3 长历史序列（long_history/features/ 37MB 11年）接入执行」。目标＝让 11 年长历史 IV 分位可算、可解读，补足短历史（34 天）算不出长窗分位的结构性缺口。
+
+**口径证伪（实测，不可拼接）**：重叠 33 日 × 6 标的内连接 174 行，长表列与短表列口径互不兼容——`iv_term_spread` vs `term_near_far` 相关 **−0.4679**、`iv_near_atm` vs `atm_iv` 系统偏 **+0.02095**、`iv_near_skew` vs `skew_near` 最大差 **1.21267**。根因：`iv_history_rules.json:35` 定义 `iv_term_spread = iv_far_atm − iv_near_atm`，而短表 `term_near_far` 不匹配任一候选；长表 near 桶临期飙升（510050 实测 0.191→0.473）。→ **放弃拼接，改 Path A：长历史自算分位、独立并列**，两套分位口径 `_lpct_*`（长）与 `_pct_*`（短）严格区分、报告明示不可互换。
+
+**改动三文件**：
+- **`code/common/paths.py`**：新增 `LONG_HISTORY_SUBPATH` 常量 + `get_long_history_dir()`（仿 `get_margin_dir` 风格）。三档优先级：env `OPTION_LONG_HISTORY_DIR` → 候选根（`OPTION_PROJECT_ROOT`/`PROJECT_ROOT`）存在性检查 + **向上探测祖先** → 兜底标准路径。★必须向上探测：`OPTION_PROJECT_ROOT` 指向 `releases/vX` 时该目录只有 `data/rates`、无 `data/long_history`，探测能 releases/vX→releases→scripts 命中真实数据。刻意不抛异常、**不建目录**（只读资产）。
+- **`code/04b_long_history_percentile.py`（新建）**：读 `iv_term_long_by_code.parquet`（8484 行×16 列），按 code 分组对 10 个 IV levels 算长窗分位（252/504/all 三档），复用 04 的 `_pct_of` 同式；输出 `data/features/long_history_pct.parquet`（8484×64）+ `long_history_pct_current.parquet`（60×25）+ `long_history_pct_state.json`。含 SHA256 输入签名幂等跳过、到期日回退（asof=20261222，长表末日 20261223 是空壳全 NaN 行）、越界计数披露。**恒 exit 0**，异常吞掉写 `last_error`，不阻断日链。
+- **`code/06r_interpret_report.py`（v0.5.0→v0.6.0）**：新增 `build_long_history_section`（6 标的 × 10 指标三档分位表）+ 辅助函数，插在信号追踪节与四号附录之间。★短历史对照数据**实时计算**（`_short_pct_stats` 现场读 `features_pct_{date}.parquet`），不硬编码会过期的 34/760/39% 数字。12 项关键披露在场（gate 未启用/冻结快照/到期日回退/口径不可互换/−0.4679/863~2883/不构成买卖依据等）。
+
+**边界红线（逐条遵守 README §四）**：① 只读 `long_history/`，state 落 `data/features/`，实测 long_history/ 最新 mtime 未变；② 不改 sealed 判据 `iv_history_rules.json`（registered_hash `dd32dea4…`）；③ `gate.enabled=false` → 纯观测层，**不进** `option_direction` 投票链（体检第 8 项「期权方向链路可运行」通过印证）；④ **不进** `run_backfill.SCRIPT_ORDER`（长历史是冻结快照，与补跑日期无关）；⑤ `04b_` 命名会被 `run_all` 的 glob `[0-9][0-9]*_*.py` **自动纳入日链**，故必须吃 `--date` 且幂等秒退（实测二跑 0.57 秒跳过、产物 SHA256 不变）；⑥ 缺失不冒充，NaN 显示「—」绝不 fillna。
+
+**独立复核（不复用生产代码）**：04b 逐点重算 **70845 格 0 不一致**；06r 与 04b 产物逐格比对 60 行 **0 不一致**；0.0 分位 4 格反查全为 `iv_near_skew` 真实历史最低位（value==min、低于它天数=0），非 NaN 误转；剔除新章节后 06r 既有内容与备份逐字一致（忽略时间戳）。
+
+**发布**：基线停 v0.3.40 且三文件均不在基线登记 10 脚本内 → 无需重跑 capture_baseline 即可预检。`_apply_incremental` 要求 target 已存在、一次单 target，04b 新文件无法走增量声明 → **手动构建 v0.3.41 副本**（copytree v0.3.40 + cp 三文件，历史先例 v0.2.69 新增 06r / v0.3.0 新增 option_direction）。构建前带安全闸扫描差异：仅 04b 新增、06r+paths 修改、5 个 `_backup_20261130_integrity/*.bak` 为历史稳定遗留例外（v0.3.6~v0.3.40 共 35 版本都有），其余 0 意外。预检（语法/函数清单/MODULE_INFO）0 错 0 警 → postflight（06_report 8 锚点全在，06r 不在验证范围故自行用剔除法验既有零改动）→ switch current.txt v0.3.40→v0.3.41 → 双目录三文件 md5 一致 → **体检 722 项 + 8 验证全过**（含双目录一致性、期权方向链路）→ 补跑 capture_baseline 推进基线到 v0.3.41（CHANGELOG 固化踩坑②）。
+
+**价值量化**：当前 `features_pct_20261224.parquet` 冷启动 760/760（100%）、sample_days max 34、主分位列非空 39.0%；`PCT_MIN_HISTORY=20` 已过 → 真实价值是**让 252/504 长窗分位可算**（短历史结构上算不出），而非解锁停摆。后续可选：重建 PCR/GEX 11 年序列（三表 join 已验 99.7% 可达）；gate false→true 须用户另行批准。
+
+---
 
 ## 情绪链两列恒空修复（2026-12-24，v0.3.39 + v0.3.40）
 
