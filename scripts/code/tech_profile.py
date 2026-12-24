@@ -51,7 +51,10 @@ MECH_COLUMNS_REGISTRY = [
 
 def _parse(path: Path):
     try:
-        return ast.parse(path.read_text(encoding="utf-8"))
+        # utf-8-sig：容忍 UTF-8 BOM。ast.parse 对含 U+FEFF 的源码会报
+        # "invalid non-printable character"；项目里 capture_baseline.py /
+        # export_structure.py 带 BOM，用 utf-8 读会被误判为解析失败。
+        return ast.parse(path.read_text(encoding="utf-8-sig"))
     except Exception:
         return None
 
@@ -210,7 +213,16 @@ def _str_constants_in_code(tree: ast.Module) -> set[str]:
 def scan_script(path: Path) -> dict:
     tree = _parse(path)
     if tree is None:
-        return {"file": path.name, "parse_error": True}
+        # 解析失败（如带 BOM 的文件 ast.parse 会拒绝）仍须给出渲染所需字段，
+        # 否则 render 取 s["path"] 会 KeyError 把整份档案打崩。
+        try:
+            n_lines = len(path.read_text(encoding="utf-8-sig").split("\n"))
+        except Exception:
+            n_lines = 0
+        return {"file": path.name, "path": str(path), "lines": n_lines,
+                "script_version": "", "module_info": {},
+                "functions": [], "classes": [], "consts": {},
+                "parse_error": True}
     funcs = [n for n in tree.body if isinstance(n, ast.FunctionDef)]
     classes = [n for n in tree.body if isinstance(n, ast.ClassDef)]
     return {
@@ -254,7 +266,10 @@ def _current_version(root: Path) -> str:
     f = root / "releases" / "current.txt"
     if f.exists():
         try:
-            return f.read_text(encoding="utf-8").strip()
+            # 必须 utf-8-sig：文件带 BOM 时 utf-8 会把 \ufeff 留在串里，
+            # 拼成 releases/\ufeffvX/code → 目录不存在 → 整份档案静默扫成
+            # "0 个业务脚本"（2026-11-29 实测踩过）。utf-8-sig 兼容有无 BOM。
+            return f.read_text(encoding="utf-8-sig").strip()
         except Exception:
             return "(读取失败)"
     return "(未启用版本隔离)"
@@ -459,11 +474,17 @@ def render(c: dict) -> str:
         A("")
 
     A("#### 3.4 模块级常量（阈值/白名单，避免两处定义）\n")
-    for s in rel["biz"] + rel["tool"]:
-        if not s["consts"]:
+    # v1.1（2026-11-29）：补 common 模块常量。旧版只遍历 biz+tool，
+    # 导致 common/columns.py 的 FEATURE_PREFIXES（合法前缀清单，含预留项）
+    # 在报告中完全不可见——AI 查重时看不到"哪些前缀合法"与"哪些是已存在列"。
+    for s in rel["biz"] + rel["tool"] + rel.get("common", []):
+        if not s.get("consts"):
             continue
         A(f"**`{s['file']}`**\n")
         for k, v in s["consts"]:
+            # 版本号与 MODULE_INFO 属噪声，已知坑见 §6，此处只列真正的阈值/清单
+            if k in ("SCRIPT_VERSION", "MODULE_INFO"):
+                continue
             A(f"- `{k}` = `{_md_escape(v)}`")
         A("")
 

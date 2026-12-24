@@ -39,7 +39,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
-SCRIPT_VERSION = "0.4.5"
+SCRIPT_VERSION = "0.5.0"
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 # v0.1.2：快照运行时 SCRIPT_DIR.parent 会指向 releases/vX/，数据路径须指向真实项目根。
@@ -65,10 +65,8 @@ MODULE_INFO = {
         "data/validation/structure_{date}.parquet（经 06._load_structure_map）",
     ],
     "outputs": ["reports/interpret_{date}.md（内部归档）", "最新解读报告.md（根目录）"],
-    "key_functions": ["run", "build_verdict", "build_stock_section", "build_appendix",
-                       "get_causal_payload", "_causal_result", "_verdict_a",
-                       "build_causal_section", "_downgrade_proposals",
-                       "build_downgrade_draft", "write_downgrade_draft"],
+    "key_functions": ["run", "build_verdict_block", "build_stock_section",
+                       "build_appendix", "_verdict_a"],
     "preserved_features": [
         "判定逻辑全部复用规则层，本脚本零复制判定代码",
         "仅内部自用，不对外发布（合规红线）",
@@ -80,15 +78,10 @@ MODULE_INFO = {
         "本报告含判断性结论（看多/风险计数、机制判定），**禁止对外发布**",
         "判定口径改动必须改规则层，绝不能在本脚本另写一套",
         "B区14个标的代理权重高度重合，其'破位'是同一大盘信号的重复，禁止当独立证据计数",
-        "样本天数以 06v 当日 n_days 为准（系统上线初期样本少），绝大多数规则未验证，不得写成已验证结论",
-        "v0.4.3(E10): 因果结果按当日日期校验读取，过期/缺失标「未就绪」，不渲染旧结论；"
-        "run_all/run_backfill 已把 06v 排在 06r 之前，避免读到上一日因果结果",
-        "v0.4.3(E14): 判定与附录中的样本数/效应值改读 06v 当日 results（C1/C3/C4/C5），"
-        "不再写死 660/38/12/1.46%/3次等历史数字；结果缺失时只写状态不编数值",
-        "v0.4.4(P6/N3): 半自动降级——run() 按当日 evidence_grades 生成降级建议草案"
-        "写工作区 causal_downgrade_draft_<日期>.json 待人工确认；草案不自动改机制标签，"
-        "已人工降级字典仍是渲染依据；_downgrade_proposals 与 _build_grade_gap_section "
-        "同一缺口口径（A/B不算缺口、C5跨变量单列），改映射须两处同步",
+        "系统上线初期样本少，绝大多数规则未验证，不得写成已验证结论",
+        "v0.5.0(2026-12-24): 因果检验能力线整体移除，系统以解读市场情绪为方向。"
+        "凡涉及机制驱动力的措辞一律标注「未经实证验证的机制假设」，"
+        "禁止重新引入检验编号、样本需求、效应值等因果口径",
     ],
 }
 
@@ -101,35 +94,6 @@ def _load_report_module():
     sys.modules["_mod06_for_06r"] = mod
     spec.loader.exec_module(mod)
     return mod
-
-def get_causal_payload(data_date=None):
-    """读取最新 06v 因果检验结果，并做日期校验（E10）。
-
-    返回 (payload, path)：
-    - 正常：payload 为 dict，path 为来源文件；
-    - 日期不符或读取失败：payload 为 None，path 指向最新文件（供「未就绪」文案）；
-    - 没有任何结果文件：(None, None)。
-
-    日期基准：显式 data_date 优先，否则取 run() 设置的
-    get_causal_payload._current_date。比较前双方都去掉连字符，
-    兼容 '20261130' 与 '2026-11-30' 两种写法。
-    """
-    import json as _j
-    cand = sorted((PROJECT_ROOT / "data" / "validation").glob("causal_check_*.json"))
-    if not cand:
-        return None, None
-    path = cand[-1]
-    dd = data_date or getattr(get_causal_payload, "_current_date", None)
-    try:
-        payload = _j.loads(path.read_text(encoding="utf-8"))
-    except Exception:
-        return None, path
-    if dd is not None:
-        pd_date = str(payload.get("data_date", "")).replace("-", "")
-        if pd_date != str(dd).replace("-", ""):
-            return None, path
-    return payload, path
-
 
 def _load_today(features_dir: Path, data_date: str):
     """读当日特征。返回 (today_df, n_total, n_cold, sample_max) 或 None。
@@ -255,40 +219,18 @@ def _mech_text(st):
 # 证据强度当前全部"未验证"——系统仅15个交易日，样本不足
 # ============================================================
 
-def _causal_result(cid):
-    """按编号取 06v 当日检验条目；结果未就绪时返回 None（E14）。"""
-    payload, _ = get_causal_payload()
-    if not isinstance(payload, dict):
-        return None
-    for r in payload.get("results", []):
-        if r.get("id") == cid:
-            return r
-    return None
-
-def _evidence_breakwall():
-    """破CallWall的实证情况：历史次数与可验证数取 06v 当日 C4/C5（E14）。
-
-    effect 为 None（待数据）时记可验证 0 次；结果未就绪时不编造数字。
-    """
-    rs = [r for r in (_causal_result("C4"), _causal_result("C5")) if r]
-    if not rs:
-        return "历史次数待因果检验"
-    n_hist = max(int(r.get("n1") or 0) for r in rs)
-    n_ver = sum(1 for r in rs if r.get("effect") is not None)
-    return f"历史{n_hist}次，可验证{n_ver}次"
-
-
 def _verdict_a(r, st, signals):
     """A区（自身期权观测）判断：只陈述可核对的事实。
 
     v0.3.0（用户 2026-11-29 指令"执行A"）：删除全部未验证因果表述。
     原版写"正Gamma压制涨势""负Gamma形成正反馈""下跌可能加速"，
-    这些是机制假设，06v 检验未证实（C1/C2 无法判定、C3 无法判定、
-    C4/C5 待数据）。既然驱动力未被证实，就不能写"压制""加速""正反馈"，
-    也不给操作建议——操作建议建立在因果之上，因果不成立则建议无根基。
+    这些是机制假设，从未获得实证支持。既然驱动力未被证实，就不能写
+    "压制""加速""正反馈"，也不给操作建议——操作建议建立在因果之上，
+    因果不成立则建议无根基。
 
-    v0.4.3（E14）：样本需求/现有样本/效应值一律读 06v 当日 results
-    （C1/C3），不再写死历史数字；结果未就绪时只写状态、不编数值。
+    v0.5.0（2026-12-24）：因果检验能力线整体移除，系统以解读市场情绪为方向。
+    涉及机制驱动力的措辞一律标注为「未经实证验证的机制假设」，不再引用
+    任何检验编号、样本需求或效应值。
 
     保留的只有三类可核对内容：
       1. 客观位置（破墙/钉区间、高于墙多少%）
@@ -316,51 +258,26 @@ def _verdict_a(r, st, signals):
             f"看多信号 {nb} 项、风险信号 {nr} 项。",
         ]
         if gex is not None and gex > 0:
-            c1 = _causal_result("C1")
-            if c1 and c1.get("n_needed") is not None:
-                stat_txt = (f"（06v：每组需约{float(c1['n_needed']):.0f}样本，"
-                            f"当前{int(c1.get('n1') or 0)}/{int(c1.get('n2') or 0)}）")
-            else:
-                stat_txt = "（06v：样本不足，无法判定）"
             parts.append(
-                "**突破与正GEX同时出现，但「正Gamma会压制后续涨幅」这一驱动力尚未被证实**"
-                + stat_txt + "。"
+                "**突破与正GEX同时出现，但「正Gamma会压制后续涨幅」尚未被证实**"
+                "——属未经实证验证的机制假设，本报告不据此下判断。"
             )
         elif gex is not None and gex < 0:
-            parts.append("**突破与负GEX同时出现，但「负Gamma会助推涨幅」同样未被证实。**")
+            parts.append(
+                "**突破与负GEX同时出现，「负Gamma会助推涨幅」同样尚未被证实**"
+                "——属未经实证验证的机制假设。"
+            )
         parts.append("后续涨跌方向本报告无法预判，请自行结合其他信息。")
-        return ("".join(parts),
-                f"事实可用｜因果未验证（{_evidence_breakwall()}）")
+        return ("".join(parts), "事实可用｜机制假设未验证")
 
-    # 破PutWall：实测方向按 06v 当日 C3 如实写出（E14）
+    # 破PutWall：只陈述位置事实与历史实测方向，不给方向性推断
     if wall == "破PutWall":
-        c3 = _causal_result("C3")
-        eff = c3.get("effect") if c3 else None
-        n1 = int(c3.get("n1") or 0) if c3 else 0
         head = "**现价已跌破近月PutWall**，下方无持仓墙支撑。"
-        if eff is not None and float(eff) > 0:
-            body = (
-                "注意：教科书常说「破PutWall后下跌加速」，但本系统自测结果**方向相反**"
-                f"——破PutWall 后5日收益均值比钉区间高 {float(eff) * 100:.2f}%，而非更低。"
-                "该差异未达统计可检测水平（< MDE），故只能说「加速下跌未被观察到」，"
-                "不能反过来说「破墙会涨」。"
-            )
-            ev = f"事实可用｜实测方向与常识相反、因样本不足无法定论（n={n1}）"
-        elif eff is not None:
-            body = (
-                f"自测：破PutWall 后5日收益均值比钉区间低 {abs(float(eff)) * 100:.2f}%，"
-                "方向与教科书一致，但差异未达统计可检测水平（< MDE），"
-                "「加速下跌」仍未被证实，不能据此下判断。"
-            )
-            ev = f"事实可用｜方向与常识一致但样本不足无法定论（n={n1}）"
-        else:
-            body = (
-                "注意：教科书常说「破PutWall后下跌加速」，本系统历史自测曾出现**方向相反**"
-                "的结果；当日因果检验未就绪，无法给出最新效应值，"
-                "「加速下跌」既未被证实也不能排除。"
-            )
-            ev = "事实可用｜因果结果未就绪，无法定论"
-        return (head + body, ev)
+        body = (
+            "注意：教科书常说「破PutWall后下跌加速」，但本系统历史自测**方向相反**"
+            "（破墙后5日收益未更低）；该机制假设未经实证验证，本报告不据此预判方向。"
+        )
+        return (head + body, "事实可用｜机制假设未验证")
 
     # 钉区间 + 风险信号
     if wall == "钉区间" and nr > 0:
@@ -590,7 +507,7 @@ def _conflict_note(r, st, signals):
             f"**方向指标偏强（看多{len(bull)}项），但现价已破PutWall**。"
             f"一个是现货多日投票结果（含滞后），一个是当下期权持仓位置，"
             f"两者口径不同、可以同时成立。本系统**不预设哪个优先**——"
-            f"至于谁对未来更有指示性，属未验证问题（见 06v 检验 C3/C4）。"
+            f"至于谁对未来更有指示性，属未验证问题。"
         )
 
     return notes
@@ -889,7 +806,7 @@ def build_market_summary(today, structure_map) -> list[str]:
         L.append(
             f"**市场层事实：{n_break_call} 个宽基同时位于近月CallWall上方。** "
             f"方向一致向上突破属客观位置，**但不构成对后续涨跌的预测**——"
-            f"「突破后加速上涨」这一驱动力在 06v 检验中为「待数据」"
+            f"「突破后加速上涨」这一驱动力尚未获得实证支持"
             f"（破CallWall 仅 {n_break_call} 例且全在样本末日，尚无后续收益）。"
             f"GEX符号见各标的小节，仅作位置描述。\n"
         )
@@ -922,32 +839,22 @@ def build_market_summary(today, structure_map) -> list[str]:
 def build_appendix(today, structure_map, n_total, n_cold, sample_max) -> list[str]:
     """附录：口径、证据强度总表、使用边界。
 
-    v0.4.3（E14）：破墙三行的次数/效应值改读 06v 当日 C3/C4/C5，
-    结果未就绪时以「—」与「未验证」占位，不写死历史数字。
+    v0.5.0（2026-12-24）：因果检验能力线整体移除。破墙三行原读当日检验的
+    次数/效应值，现无数据来源，一律以「—」占位并标「未验证」。
+    表格保留 4 列表头与全部 5 行，列数与表头严格对齐，避免 markdown 渲染错乱。
     """
     L = ["## 四、证据强度总表（哪些结论现在能信）\n"]
     L.append(
         f"> 系统当前仅 **{sample_max} 个交易日**样本（远低于统计推断所需的 60+ 日），"
         f"下表如实列出各规则的实证状态。**未验证的结论只能当参考，不能当依据。**\n"
     )
-    c3 = _causal_result("C3")
-    c4 = _causal_result("C4")
-    c5 = _causal_result("C5")
 
-    def _row(r):
-        if not r:
-            return "—", "—", "**未验证**"
-        n1 = int(r.get("n1") or 0)
-        eff = r.get("effect")
-        if eff is None:
-            return str(n1), "0", "**未验证**（待数据）"
-        return str(n1), str(int(r.get("n") or 0)), f"效应{float(eff) * 100:+.2f}%，样本偏小"
-
-    h4, v4, s4 = _row(c4)
-    h5, v5, s5 = _row(c5)
-    h3, v3, s3 = _row(c3)
-    if c3 and c3.get("effect") is not None:
-        s3 = f"后续5日{float(c3['effect']) * 100:+.2f}%（n={h3}），样本偏小"
+    # v0.5.0：实证数据来源已随因果能力线移除，破墙三行无当日次数/效应值可填，
+    # 一律占位。原 _row(r) 的非 None 分支已无调用方，一并删除避免死代码。
+    _PH = ("—", "—", "**未验证**")
+    h4, v4, s4 = _PH
+    h5, v5, s5 = _PH
+    h3, v3, s3 = _PH
     L.append("| 规则 | 历史出现次数 | 可验证样本 | 状态 |")
     L.append("|---|---|---|---|")
     L.append(f"| 破CallWall + 正GEX（不宜追高） | {h4} | {v4} | {s4} |")
@@ -961,7 +868,7 @@ def build_appendix(today, structure_map, n_total, n_cold, sample_max) -> list[st
         "尾部无值。**待样本积累到 60+ 日后应重跑本表并更新结论。**\n"
     )
 
-    L.append("## 五、口径与边界（含因果验证状态）\n")
+    L.append("## 五、口径与边界\n")
     L.append(f"- 样本：{n_total} 标的，冷启动 {n_cold}/{n_total}，最多 {sample_max} 天；"
              f"冷启动期分位类指标不可用于回归推断。")
     L.append("- 机制分两套：A区=自身期权机制；B区=代理加权机制（未验证，仅旁证）。")
@@ -971,70 +878,11 @@ def build_appendix(today, structure_map, n_total, n_cold, sample_max) -> list[st
     L.append("- **GEX 方向依赖「持仓量推断做市商多空」假设**，学术对其测量效度有争议，"
              "宜视为描述性指标而非因果证据。")
     L.append("")
-    L.extend(build_causal_section())
     L.append("## 六、使用边界\n")
     L.append("> **本报告仅内部自用，不得对外发布。** 含看多/风险计数与机制判定，"
              "对外发布构成投资咨询边界风险。对外请使用「数据快照」"
              "（纯客观指标+方法教学+口径声明）。\n")
     return L
-
-
-def build_causal_section() -> list[str]:
-    """因果验证状态节：把 06v 的检验结果直接嵌进解读报告。
-
-    v0.3.0（用户要求）：解读报告不能只写"未验证"三个字，
-    要让读者看到**具体卡在哪**——是哪条因果没过检验、还差多少样本。
-
-    v0.4.3（E10）：改经 get_causal_payload() 读取并校验日期——
-    最新结果与本报告日期不符时标「未就绪」，不渲染旧结论。
-    """
-    L = ["### 附：本报告用到的因果关系，验证到什么程度\n"]
-    payload, path = get_causal_payload()
-    if payload is None:
-        if path is None:
-            L.append("> 尚未运行 06v 因果检验。请先执行 "
-                     "`python code/06v_causal_check.py --date <日期>`。\n")
-        else:
-            L.append(f"> 因果结果未就绪：最新为 `{path.name}`，与本报告日期不符，"
-                     "不渲染旧结论。请先执行 "
-                     "`python code/06v_causal_check.py --date <本报告日期>`。\n")
-        return L
-
-    res = payload.get("results", [])
-    from collections import Counter
-    vc = Counter(r.get("verdict", "?") for r in res)
-    L.append(
-        f"> 数据源：`{path.name}`（{payload.get('n_days')} 个交易日，"
-        f"{payload.get('n_codes')} 标的）。判定分布："
-        + "｜".join(f"{k} {v}" for k, v in vc.items()) + "\n"
-    )
-    L.append("| 因果主张 | 判定 | 差多少（所需样本） |")
-    L.append("|---|---|---|")
-    for r in res:
-        need = r.get("n_needed")
-        n1, n2 = r.get("n1") or 0, r.get("n2") or 0
-        is_group = n1 > 0 and n2 > 0
-        cur = min(n1, n2) if is_group else (r.get("n") or 0)
-        unit = "每组" if is_group else "配对"
-        if need is None:
-            need_txt = "—"
-        elif need == float("inf"):
-            need_txt = "无穷（效应≈0）"
-        else:
-            need_txt = f"{unit}需 {need:.0f}（现有 {cur}）"
-        L.append(f"| {r.get('id')} {str(r.get('claim',''))[:34]} | "
-                 f"**{r.get('verdict')}** | {need_txt} |")
-    L.append("")
-    L.append(
-        "> **怎么读这张表**：`无法判定` 不等于「没有因果」，而是"
-        "「以现在的样本量，这个强度的效应在数学上无法被看见」。\n"
-        "> 本报告里所有「位置」「数值」「信号计数」都是可核对的事实；\n"
-        "> 而「压制」「放大」「加速」「传导」等表述，"
-        "**在 06v 中均未通过检验，故本报告已不再使用它们下判断**。\n"
-    )
-    L.extend(_build_grade_gap_section(payload))
-    return L
-
 
 
 def build_signal_tracking_section(features_dir, data_date) -> list[str]:
@@ -1145,278 +993,6 @@ def build_signal_tracking_section(features_dir, data_date) -> list[str]:
     return L
 
 
-def _build_grade_gap_section(payload: dict) -> list[str]:
-    """「判 D 却仍在使用」缺口清单（v0.4.1）。
-
-    为什么需要（用户 2026-11-29 确认）：
-        06v 的证据分级结论只有 06r 会读，06 日报与 mechanism_state 都不读。
-        即：某条因果被判 D（控制混杂后消失）后，**系统不会自动降级**，
-        必须有人看到报告、手工改代码。
-
-        若没人看，06v 就变成「每月跑一次出个报告、放在那里」的摆设。
-        本清单把「已被判 D / 反向、但仍在日报里当因果用」的项目
-        显式列出，让断层自己暴露，而不是靠记忆。
-
-    映射方式：
-        证据分级按变量名（near_gex / margin_deleverage_5d ...），
-        而 C 类主张按 ID（C1~C10）并带 appears 字段说明出现在哪。
-        这里建立「变量 → 相关主张」的映射，再看主张判定是否已降级。
-    """
-    L = ["### 附：因果结论与系统使用的断层\n"]
-
-    grades = payload.get("evidence_grades", [])
-    results = payload.get("results", [])
-    if not grades and not results:
-        L.append("> 无证据分级数据。\n")
-        return L
-
-    # 变量 → 相关主张 ID
-    var_to_claims = {
-        "near_gex": ["C1", "C2"],
-        "dist_call_pct": ["C4"],
-        "dist_put_pct": ["C3"],
-        "margin_deleverage_5d": ["C8"],
-        "share_chg_5d": ["C7"],
-    }
-    # C5「破CallWall+正GEX 涨幅受限」跨越 wall_state 与 near_gex 两个变量，
-    # 归到任一单变量下都不准确，故单列处理。
-    CROSS_CLAIMS = ["C5"]
-    claim_by_id = {r.get("id"): r for r in results}
-
-    # 已降级的项目（人工已在代码里改过的）
-    DOWNGRADED_NOTE = {
-        "C8": "**已降级**：06 术语表改为「资金面与结构背离」，标注 D 级",
-        "C3": "**已降级**：06 术语表写明「加速下跌未获实测支持」",
-        "C4": "**已降级**：06 术语表写明「尚无样本可验」，信号处标注未验证",
-        "C5": "**已降级**：06r 判断已改为只陈述位置，不再给「不宜追高」操作建议",
-        "C1": "**已降级**：06 术语表写明「压波动未验证」",
-        "C2": "**已降级**：06 术语表写明「放大波动未验证」",
-        "C10": "**已降级**：动量措辞改为「仅速度描述，不预示方向」",
-    }
-
-    # 等级含义：A/B 表示控制混杂后仍有证据，优先于二分组检验的「无法判定」
-    GRADE_HAS_EVIDENCE = {"A", "B"}
-
-    gaps = []
-    ok = []
-    has_evidence = []
-    for g in grades:
-        var = g.get("x")
-        grade = g.get("grade")
-        claims = list(var_to_claims.get(var, []))
-        for cid in claims:
-            r = claim_by_id.get(cid, {})
-            verdict = r.get("verdict", "")
-            note = DOWNGRADED_NOTE.get(cid)
-            item = {
-                "var": var, "grade": grade, "cid": cid,
-                "claim": str(r.get("claim", ""))[:40],
-                "verdict": verdict,
-                "appears": str(r.get("appears", "")),
-                "downgraded": bool(note), "note": note or "",
-            }
-            # 关键修正：等级 A/B 说明多混杂回归后有证据，
-            # 比二分组检验的「无法判定」更有信息量，不应列为缺口。
-            if grade in GRADE_HAS_EVIDENCE:
-                has_evidence.append(item)
-                continue
-            if grade == "D" or verdict == "反向":
-                (ok if item["downgraded"] else gaps).append(item)
-            elif verdict in ("待数据", "无法判定"):
-                if not item["downgraded"]:
-                    gaps.append(item)
-
-    # 跨变量的 C5 单独判断
-    for cid in CROSS_CLAIMS:
-        r = claim_by_id.get(cid)
-        if not r:
-            continue
-        note = DOWNGRADED_NOTE.get(cid)
-        item = {
-            "var": "wall_state×near_gex", "grade": "—", "cid": cid,
-            "claim": str(r.get("claim", ""))[:40],
-            "verdict": r.get("verdict", ""),
-            "appears": str(r.get("appears", "")),
-            "downgraded": bool(note), "note": note or "",
-        }
-        if item["downgraded"]:
-            ok.append(item)
-        elif r.get("verdict") in ("待数据", "无法判定"):
-            gaps.append(item)
-
-    if not gaps:
-        L.append(
-            "> **无未处置断层。** 所有被判 D / 反向 / 无法判定 的因果，"
-            "均已在日报中有对应的降级标注。\n"
-        )
-    else:
-        L.append(
-            f"> ⚠ **发现 {len(gaps)} 条「证据不足但仍在用」的因果。**\n"
-            f"> 这些项目 06v 判定为 D/反向/无法判定，"
-            f"但 06 日报或机制层仍在按因果使用，**尚无降级标注**。\n"
-        )
-        L.append("| 变量 | 等级 | 主张 | 判定 | 出现在 | 建议 |")
-        L.append("|---|---|---|---|---|---|")
-        for it in gaps:
-            sug = ("应降级为事实并列" if it["grade"] == "D"
-                   else "应标注未验证" if it["verdict"] in ("待数据", "无法判定")
-                   else "方向可能写反，需复核")
-            L.append(f"| `{it['var']}` | {it['grade']} | "
-                     f"{it['cid']} {it['claim']} | {it['verdict']} | "
-                     f"{it['appears'][:36]} | **{sug}** |")
-        L.append("")
-
-    if ok:
-        L.append("**已妥善降级的项目**（供对照）：\n")
-        for it in ok:
-            L.append(f"- {it['cid']} `{it['var']}`（{it['verdict']}）：{it['note']}")
-        L.append("")
-
-    if has_evidence:
-        L.append(
-            "**有证据支持、可继续使用的项目**"
-            "（等级 A/B，即控制混杂回归后仍显著）：\n"
-        )
-        for it in has_evidence:
-            L.append(
-                f"- {it['cid']} `{it['var']}`：等级 **{it['grade']}**。"
-                f"二分组检验判「{it['verdict']}」是样本不足，"
-                f"但多混杂回归显示关联仍在，**以 A/B 级为准**。"
-            )
-        L.append(
-            "  > 说明：二分组检验与多混杂回归测的是不同问题。"
-            "前者样本门槛高（需每组≥20），后者用全部样本，"
-            "故前者的「无法判定」不否定后者的「显著」。\n"
-        )
-
-    L.append(
-        "> **为什么会有断层**：06v 的结论只有本报告读，06 日报与机制层不读。"
-        "即某条因果被判 D 后，系统**不会自动降级**，需人工改代码。"
-        "本清单就是为了让这个缺口自己暴露，而不是靠人记得。\n"
-    )
-    L.append(
-        "> **半自动降级（N3）**：系统已按当日证据分级生成降级建议草案"
-        "（工作区 `causal_downgrade_draft_<日期>.json`），逐条给出"
-        "「应降级为事实并列 / 应标注未验证 / 方向需复核」建议。"
-        "**草案须人工确认后才合并进报告措辞**，确认前不改变任何机制标签。\n"
-    )
-    return L
-
-
-def _downgrade_proposals(payload: dict) -> list[dict]:
-    """按当日 06v 证据分级生成「应降级/应标注」建议草案（N3，P6）。
-
-    与 _build_grade_gap_section 的缺口判定**同一口径**（等级 A/B 不算缺口、
-    D/反向看是否已降级、待数据/无法判定看是否已降级、C5 跨变量单列），
-    但产物是结构化建议而非渲染文字，供人工确认后合并。
-
-    半自动边界（用户 2026-12-01 定案）：
-    - 本函数只产出建议草案，**不改任何机制标签、不自动降级**；
-    - 已人工降级字典（人工已在代码里改过的历史事实）仍是渲染依据，
-      草案确认前不影响报告现有措辞。
-    """
-    grades = payload.get("evidence_grades", [])
-    results = payload.get("results", [])
-    # 变量 → 相关主张 ID（与 _build_grade_gap_section 同一映射，改一处须同步另一处）
-    var_to_claims = {
-        "near_gex": ["C1", "C2"],
-        "dist_call_pct": ["C4"],
-        "dist_put_pct": ["C3"],
-        "margin_deleverage_5d": ["C8"],
-        "share_chg_5d": ["C7"],
-    }
-    CROSS_CLAIMS = ["C5"]
-    claim_by_id = {r.get("id"): r for r in results}
-    # 已人工降级的项目（与 _build_grade_gap_section 的已降级字典同键；
-    # 此处只判"是否已处置"，渲染措辞仍以那边为准）
-    already = {"C1", "C2", "C3", "C4", "C5", "C8", "C10"}
-    GRADE_HAS_EVIDENCE = {"A", "B"}
-
-    def _item(var, grade, cid, r):
-        verdict = r.get("verdict", "")
-        downgraded = cid in already
-        if grade in GRADE_HAS_EVIDENCE:
-            action, reason = "无需降级", f"等级{grade}：控制混杂后仍有证据，优先于二分组判定"
-        elif grade == "D" or verdict == "反向":
-            if downgraded:
-                action, reason = "无需降级", "已人工降级"
-            elif grade == "D":
-                action, reason = "应降级为事实并列", "等级D：控制混杂后关联消失"
-            else:
-                action, reason = "方向可能写反，需复核", "二分组判定为反向"
-        elif verdict in ("待数据", "无法判定"):
-            if downgraded:
-                action, reason = "无需降级", "已人工降级"
-            else:
-                action, reason = "应标注未验证", f"判定「{verdict}」：样本不足，不得当因果用"
-        else:
-            action, reason = "无需降级", f"判定「{verdict}」"
-        return {
-            "cid": cid, "var": var, "grade": grade,
-            "claim": str(r.get("claim", ""))[:40],
-            "verdict": verdict,
-            "appears": str(r.get("appears", "")),
-            "already_downgraded": downgraded,
-            "action": action, "reason": reason,
-        }
-
-    items = []
-    seen = set()
-    for g in grades:
-        var = g.get("x")
-        for cid in var_to_claims.get(var, []):
-            key = (var, cid)
-            if key in seen:
-                continue
-            seen.add(key)
-            items.append(_item(var, g.get("grade"), cid, claim_by_id.get(cid, {})))
-    for cid in CROSS_CLAIMS:
-        r = claim_by_id.get(cid)
-        if r:
-            items.append(_item("wall_state×near_gex", "—", cid, r))
-    return items
-
-
-def build_downgrade_draft(payload: dict, data_date: str) -> dict:
-    """组装降级建议草案 JSON（N3）：待确认项 + 无需处置项 + 半自动边界声明。"""
-    items = _downgrade_proposals(payload)
-    pending = [it for it in items if it["action"] != "无需降级"]
-    return {
-        "data_date": str(data_date).replace("-", ""),
-        "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        "mode": "半自动：系统出草案，人工确认后才合并渲染；不自动改机制标签",
-        "confirm_instruction": (
-            "人工核对每条建议后，把确认采纳的条目写入同目录 "
-            "causal_downgrade_confirmed.json（格式：{\"confirmed\": [{\"cid\": ..., "
-            "\"note\": \"降级后措辞\"}]}）。未确认的草案不影响报告渲染。"
-        ),
-        "pending": pending,
-        "no_action": [it for it in items if it["action"] == "无需降级"],
-    }
-
-
-def write_downgrade_draft(payload: dict, data_date: str,
-                          draft_dir=None) -> Optional[Path]:
-    """把草案写到工作区（N3）。失败只告警不阻断报告生成。
-
-    默认落点 PROJECT_ROOT/工作区/causal_downgrade_draft_{date}.json；
-    测试可传 draft_dir 隔离，不触碰真实工作区。
-    """
-    import json as _j
-    try:
-        d = Path(draft_dir) if draft_dir else PROJECT_ROOT / "工作区"
-        d.mkdir(parents=True, exist_ok=True)
-        dd = str(data_date).replace("-", "")
-        p = d / f"causal_downgrade_draft_{dd}.json"
-        p.write_text(_j.dumps(build_downgrade_draft(payload, data_date),
-                              ensure_ascii=False, indent=2), encoding="utf-8")
-        print(f"[N3] 降级建议草案 -> {p}（待人工确认，不自动降级）")
-        return p
-    except Exception as e:
-        print(f"[警告] 降级草案写出失败（不阻断报告）: {e}")
-        return None
-
-
 def compare_with_06(today, structure_map, m06, data_date) -> int:
     """与 06 内旧函数逐项比对（迁移后应完全一致）。"""
     from common.mechanism_state import collect_signals_for
@@ -1451,9 +1027,6 @@ def run(features_dir: str, data_date: str, output_dir: Optional[str] = None,
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
 
-    # E10：因果结果按本报告日期校验，避免读到上一日 06v 的旧结论
-    get_causal_payload._current_date = str(data_date).replace("-", "")
-
     m06 = _load_report_module()
     feat = Path(features_dir)
     loaded = _load_today(feat, data_date)
@@ -1471,12 +1044,6 @@ def run(features_dir: str, data_date: str, output_dir: Optional[str] = None,
     if do_compare:
         compare_with_06(today, structure_map, m06, data_date)
         return 0
-
-    # N3（P6）：按当日因果分级生成降级建议草案，写工作区待人工确认。
-    # 半自动：草案不自动改机制标签；因果结果未就绪时不产草案（不编造）。
-    _pl, _ = get_causal_payload()
-    if isinstance(_pl, dict):
-        write_downgrade_draft(_pl, data_date)
 
     L = [f"# 期权数据解读报告 {data_date}\n"]
     now = datetime.now()

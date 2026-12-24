@@ -14,7 +14,12 @@ import pytest
 
 
 def test_script_order_is_full_and_fixed(script_loader):
-    """8 个脚本、固定顺序，含 00/02（用户要求全部脚本）。"""
+    """10 个脚本、固定顺序，含 00/02/06b/06r（全部脚本+全部产出）。
+
+    v0.2.76：原清单只到 06b（9个），漏了 06r，
+    导致「一键补跑」不出解读报告。现与 run_all 自动发现同序。
+    2026-12-24：因果检验能力线整体移除，清单由 11 项减为 10 项。
+    """
     mod = script_loader("run_backfill.py")
     assert mod.SCRIPT_ORDER == [
         "00_validate.py",
@@ -24,8 +29,13 @@ def test_script_order_is_full_and_fixed(script_loader):
         "05_validate_leadlag.py",
         "05b_structure_validation.py",
         "06_report.py",
+        "06b_b2b_report.py",
+        "06r_interpret_report.py",
         "07_scorecard.py",
     ]
+    # 日报（06）必须先于解读报告（06r）——06r 经 06 的结构映射取数
+    assert mod.SCRIPT_ORDER.index("06_report.py") < \
+        mod.SCRIPT_ORDER.index("06r_interpret_report.py")
 
 
 def test_no_skip_or_partial_switch(script_loader):
@@ -146,3 +156,36 @@ def test_fail_fast_no_continue_on_error(script_loader):
     idx = src.find("[中断]")
     seg = src[idx:idx + 900]
     assert "continue" not in seg, "失败后不得继续往后跑"
+
+
+def test_prepare_data_dry_run_no_fetch(script_loader, monkeypatch, capsys):
+    """dry-run 数据准备只打印计划，不得真正抓两融/利率。"""
+    mod = script_loader("run_backfill.py")
+    import fetch_margin as fm
+    called = []
+    monkeypatch.setattr(fm, "fetch_one", lambda d, now=None: called.append(d))
+    mod.prepare_data(mod._resolve_code_dir(), ["20261120"], dry_run=True)
+    assert called == [], "dry-run 不应触发抓取"
+    assert "dry-run" in capsys.readouterr().out
+
+
+def test_prepare_data_fetches_margin_and_rates(script_loader, monkeypatch, capsys):
+    """实际执行须逐日抓两融+利率，且真失败不抛异常（诚实降级）。"""
+    mod = script_loader("run_backfill.py")
+    import fetch_margin as fm
+    from common import risk_free as rf
+    mdays, rdays = [], []
+    monkeypatch.setattr(fm, "fetch_one",
+                        lambda d, now=None: (mdays.append(d.strftime("%Y%m%d")),
+                                             {"date": d.strftime("%Y%m%d"),
+                                              "sse": "ok: 1B", "szse": "ok: 1B"})[1])
+    monkeypatch.setattr(rf, "get_rate_state",
+                        lambda d8, refresh=False: (rdays.append(d8),
+                                                   {"status": "verified",
+                                                    "fetch_class": "ok"})[1])
+    monkeypatch.setattr(mod.time, "sleep", lambda s: None)
+    mod.prepare_data(mod._resolve_code_dir(), ["20261119", "20261120"], dry_run=False)
+    assert mdays == ["20261119", "20261120"]
+    assert rdays == ["20261119", "20261120"]
+    out = capsys.readouterr().out
+    assert "两融" in out and "利率" in out

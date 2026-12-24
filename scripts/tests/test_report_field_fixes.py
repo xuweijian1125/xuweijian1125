@@ -155,19 +155,34 @@ def test_intact_wall_keeps_buffer(script_loader):
 # ---------- #5 动量语义 ----------
 
 @pytest.mark.parametrize("ret5,ret20,expect_kw,forbid_kw", [
-    (2.11, -5.32, "跌势放缓", "雨在加速"),
-    (0.0, -12.42, "跌势放缓", "雨在加速"),
-    (3.21, -19.92, "跌势放缓", "雨在加速"),
-    (-10.0, -5.0, "跌势加速", "放缓"),
-    (10.0, 5.0, "涨势加速", "放缓"),
-    (1.0, 5.0, "涨势放缓", "加速"),
+    (2.11, -5.32, "跌速已放缓", "涨势加速"),
+    (0.0, -12.42, "跌速已放缓", "涨势加速"),
+    (3.21, -19.92, "跌速已放缓", "涨势加速"),
+    (-10.0, -5.0, "跌速在加快", "涨势加速"),
+    (10.0, 5.0, "涨速在加快", "涨势加速"),
+    (1.0, 5.0, "涨速已放缓", "涨势加速"),
 ])
 def test_momentum_phrase_direction(script_loader, ret5, ret20, expect_kw, forbid_kw):
+    """动量措辞只描述速度，不得暗示"涨势加速/延续"。
+
+    v0.6.13：历史检验判定「反向」（r=-0.22，动量最强组后续反而更差
+    1.82pct，22标的中20个负相关），故删除"涨势加速"类延续暗示。
+    """
     mod = script_loader("06_report.py")
     md = ret5 - ret20 / 4
     txt = mod._momentum_phrase(md, ret20, ret5)
     assert expect_kw in txt, f"应含 {expect_kw}，实际 {txt}"
     assert forbid_kw not in txt, f"不应含 {forbid_kw}，实际 {txt}"
+    assert "不预示后续方向" in txt, "动量描述须声明不预示方向"
+
+
+def test_momentum_no_direction_claim(script_loader):
+    """动量措辞不得含任何"延续/加速"式方向断言。"""
+    mod = script_loader("06_report.py")
+    for ret5, ret20 in [(10.0, 5.0), (-10.0, -5.0), (2.11, -5.32), (1.0, 5.0)]:
+        txt = mod._momentum_phrase(ret5 - ret20 / 4, ret20, ret5)
+        for bad in ("涨势加速", "跌势加速", "趋势延续", "强势延续"):
+            assert bad not in txt, f"不得含方向断言 {bad}：{txt}"
 
 
 def test_momentum_marks_rebound(script_loader):
@@ -216,11 +231,15 @@ def test_direction_score_flat_is_neutral(script_loader):
     assert s == -4, f"持平应记0，实际总分 {s}"
 
 
-def test_vote_missing_is_zero(script_loader):
+def test_vote_missing_is_abstain(script_loader):
+    """v0.3.7（真实性原则 2026-11-29）：缺失弃权返回 None，不再记 0 中性票。
+
+    旧行为把"不知道"当成"中性"，会稀释真实信号、让全缺失标的显得方向中性。
+    """
     mod = script_loader("03_spot_features.py")
-    assert mod._vote(None) == 0
-    assert mod._vote(np.nan) == 0
-    assert mod._vote(0) == 0
+    assert mod._vote(None) is None
+    assert mod._vote(np.nan) is None
+    assert mod._vote(0) == 0        # 恰好持平仍算中性
     assert mod._vote(0.5) == 1
     assert mod._vote(-0.5) == -1
 

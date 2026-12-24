@@ -72,11 +72,17 @@ def test_mech_columns_in_structure_table():
 
 
 def test_backfill_order_unchanged():
-    """一键补跑清单不得被改动（阶段一不动集成）。"""
+    """一键补跑清单为10脚本（含06b/06r产出），不得混入08/mech机制脚本。
+
+    v0.2.76：原为9脚本，漏了06r，补跑会缺解读报告。
+    2026-12-24：因果检验能力线整体移除，清单由11减为10。
+    """
     src = (_ROOT / "code" / "run_backfill.py").read_text(encoding="utf-8")
     m = re.search(r"SCRIPT_ORDER = \[(.*?)\]", src, re.S)
     order = re.findall(r'"([^"]+)"', m.group(1))
-    assert len(order) == 8
+    assert len(order) == 10
+    for must in ("06b_b2b_report.py", "06r_interpret_report.py"):
+        assert must in order, f"补跑清单缺 {must}"
     assert not any("08" in x or "mech" in x for x in order)
 
 
@@ -204,13 +210,14 @@ def test_gloss_version_renders_mech(script_loader):
     src = Path(mod.__file__).read_text(encoding="utf-8")
     # 确认 build_a_section 调的是 gloss 版
     assert "_append_structure_line_gloss(r, structure_map, lines)" in src
-    # gloss 版必须含机制后缀
-    i = src.find("def _append_structure_line_gloss")
-    seg = src[i:i + 1600]
-    assert "_mech_suffix" in seg, "gloss 版未接入机制状态"
-    j = src.find("def _append_b_structure_line_gloss")
-    segb = src[j:j + 2600]
-    assert "_mech_proxy_suffix" in segb, "B区 gloss 版未接入"
+    # gloss 版必须含机制后缀。截取到下一个顶层 def 为函数边界，
+    # 不用固定字符窗口（函数体随版本变长会截断，实测踩过）。
+    def _func_body(name):
+        a = src.find("def " + name)
+        b = src.find("\ndef ", a + 1)
+        return src[a:b if b > 0 else len(src)]
+    assert "_mech_suffix" in _func_body("_append_structure_line_gloss"), "gloss 版未接入机制状态"
+    assert "_mech_proxy_suffix" in _func_body("_append_b_structure_line_gloss"), "B区 gloss 版未接入"
 
 
 def test_mech_suffix_hidden_when_unavailable(script_loader):
@@ -268,3 +275,51 @@ def test_module_info_registered():
     assert hasattr(m, "MODULE_INFO")
     assert m.MODULE_INFO["name"].endswith("mechanism_state.py")
     assert m.MODULE_INFO["known_pitfalls"]
+
+
+# ---------- 墙失守否决（v0.1.3） ----------
+
+def test_wall_break_vetoes_buffer():
+    """正Gamma+近月破Put墙：buf 仍偏高，但必须降级 contested。
+
+    实测 588000：正Gamma 使 buf=0.60，旧版判 buffer，
+    与"已破Put墙、墙已失守"矛盾。现应 contested。
+    """
+    m = _mech()
+    row = {"proxy_gamma_score": 1.0, "near_wall_state": "破PutWall"}
+    out = m.compute_mechanism_state(row)
+    assert out["mech_regime_label"] == "contested"
+    assert out["mech_state_status"] == "buffer_vetoed_by_wall_break"
+    # 评分公式不变，只改标签
+    assert pd.notna(out["mech_buffer_score"])
+
+
+def test_no_wall_veto_when_pinned():
+    """正Gamma+钉区间：正常 buffer，不应误否决。"""
+    m = _mech()
+    row = {"proxy_gamma_score": 1.0, "near_wall_state": "钉区间"}
+    out = m.compute_mechanism_state(row)
+    assert out["mech_regime_label"] == "buffer"
+    assert out["mech_state_status"] == "ok"
+
+
+def test_wall_veto_only_own_wall_not_proxy():
+    """墙否决只看自身近月墙态；B区无 near_wall_state 时不触发。
+
+    代理墙分是别的标的，不能据此否决本标的牵制。
+    """
+    m = _mech()
+    # B区行：只有 proxy_wall_score（偏下方破位），无自身近月墙态
+    row = {"proxy_gamma_score": 1.0, "proxy_wall_score": -0.9}
+    out = m.compute_mechanism_state(row)
+    assert out["mech_state_status"] != "buffer_vetoed_by_wall_break"
+
+
+def test_deleverage_veto_priority_over_wall():
+    """同时去杠杆+破墙时，资金面否决优先（两者都降级 contested）。"""
+    m = _mech()
+    row = {"proxy_gamma_score": 1.0, "near_wall_state": "破PutWall",
+           "margin_deleverage_5d": -0.30}
+    out = m.compute_mechanism_state(row)
+    assert out["mech_regime_label"] == "contested"
+    assert out["mech_state_status"] == "buffer_vetoed_by_deleverage"

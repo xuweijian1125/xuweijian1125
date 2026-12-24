@@ -139,12 +139,35 @@ def test_deleverage_not_impersonating_liquidation():
 
 
 def test_svar_gate_is_regime_count_not_days():
-    """M5 门槛必须是最稀有状态观测数，不是总天数。"""
+    """M5 门槛必须是最稀有状态观测数，不是总天数。
+
+    v0.2.79（用户指出的第2条）：原 now 写「最稀有状态累计观测=0
+    （buffer=229 amplify=5 ...）」，但四个状态都出现了、最少是5，
+    与「=0」自相矛盾（0 是"含未出现状态"口径）。现区分两个口径：
+    已出现状态的最小值 vs 从未出现的状态名单。
+    """
     m = _rm()
     x = next(i for i in m._items(_ROOT) if i["id"] == "M5")
     assert "状态" in x["gate"]
     assert "观测" in x["gate"]
-    assert "最稀有状态" in x["now"]
+    assert "最稀有已出现状态" in x["now"], "须明确是「已出现」状态的最小值"
+    # 不得再出现「最稀有状态累计观测=0」这种与括号数据打架的写法
+    assert "累计观测=0" not in x["now"]
+    # 若括号里有状态计数，最小值必须与「最稀有已出现状态」一致
+    import re
+    nums = [int(v) for v in re.findall(r"=\s*(\d+)", x["now"].split("（")[-1]
+                                       if "（" in x["now"] else "")]
+    if nums:
+        assert int(re.search(r"最稀有已出现状态=(\d+)", x["now"]).group(1)) == min(nums), \
+            "最稀有已出现状态必须等于括号中各状态计数的最小值"
+
+
+def test_svar_gate_lists_absent_states_explicitly():
+    """从未出现的状态必须列出名字，不能含糊写 0。"""
+    m = _rm()
+    x = next(i for i in m._items(_ROOT) if i["id"] == "M5")
+    assert ("从未出现" in x["now"]) or ("全部状态均出现过" in x["now"]), \
+        "须明示是否有从未出现的状态"
 
 
 def test_regime_count_accumulates_history_not_single_day():

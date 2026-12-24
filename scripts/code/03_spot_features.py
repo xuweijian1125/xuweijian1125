@@ -22,28 +22,14 @@ from typing import Dict, List, Optional
 import numpy as np
 import pandas as pd
 
-SCRIPT_VERSION = "0.4.1"
+SCRIPT_VERSION = "0.4.16"
 
-# ============ B区代理权重（硬编码，过渡版，未验证）============
-PROXY_WEIGHTS = {
-    "159865": {"510300": 0.60, "510500": 0.20, "159915": 0.20},  # 养殖
-    "159611": {"510300": 0.60, "510050": 0.30, "510500": 0.10},  # 电力
-    "159736": {"510300": 0.70, "510050": 0.20, "510500": 0.10},  # 食品饮料
-    "512800": {"510050": 0.70, "510300": 0.30},                 # 银行
-    "560280": {"510300": 0.60, "510500": 0.30, "510050": 0.10},  # 工程机械
-    "159859": {"159915": 0.50, "510300": 0.30, "588000": 0.20},  # 生物医药
-    "159516": {"588000": 0.70, "510300": 0.20, "159915": 0.10},  # 半导体设备
-    "515210": {"510050": 0.50, "510300": 0.40, "510500": 0.10},  # 钢铁
-    "560860": {"510300": 0.50, "510500": 0.30, "510050": 0.20},  # 工业有色
-    "159870": {"510300": 0.60, "510500": 0.30, "510050": 0.10},  # 化工
-    "512200": {"510050": 0.50, "510300": 0.40, "510500": 0.10},  # 房地产
-    "512000": {"510300": 0.60, "510050": 0.20, "159915": 0.20},  # 券商
-    "561360": {"510050": 0.70, "510300": 0.30},                 # 石油
-    "515220": {"510050": 0.60, "510300": 0.40},                 # 煤炭
-    "515880": {"159915": 0.60, "510300": 0.30, "588000": 0.10},  # 通信
-}
-DEFAULT_PROXY = {"510300": 1.0}
-NO_PROXY_CODES = {"518880"}  # 黄金：商品类，无权益代理
+# ============ B区代理权重（P4配置单源：settings.json，主观权重，未验证）============
+from common.config import load_settings_strict as _load_settings_strict
+_P4_CFG = _load_settings_strict()
+PROXY_WEIGHTS = _P4_CFG["proxy_weights"]
+DEFAULT_PROXY = _P4_CFG["default_proxy"]
+NO_PROXY_CODES = set(_P4_CFG["no_proxy_codes"])  # 黄金：商品类，无权益代理
 
 SPOT_COL_ALIASES = {'code': ['代码', '交易代码', 'code'], 'name': ['名称', 'name'], 'close': ['现价', '收盘价', 'close'], 'chg': ['涨幅%', '涨幅', '涨跌幅%'], 'ret5': ['5日涨幅%', '5日涨幅'], 'ret20': ['20日涨幅%', '20日涨幅'], 'ret60': ['60日涨幅%', '60日涨幅'], 'volratio': ['量比'], 'turnover': ['换手%', '换手率%'], 'mainnet': ['主力净比%', '主力净比'], 'amount': ['总金额', '成交额'], 'ma5dist': ['距5日线%', '距5日线'], 'updays': ['连涨天'], 'share': ['份额', '总份额', '流通份额', '基金份额', '最新份额', '总股本(亿)', '总股本', 'share', 'shares'], 'shape_s': ['短期形态'], 'shape_m': ['中期形态'], 'shape_l': ['长期形态']}
 
@@ -52,7 +38,7 @@ ENCODINGS = ["gbk", "gb18030", "utf-8-sig", "utf-8"]
 # ============ MODULE_INFO（update_map.py 读取，勿删）============
 MODULE_INFO = {
     "name": "03_spot_features.py",
-    "version": "0.4.1",
+    "version": SCRIPT_VERSION,
     "inputs": [
         "data/indicators/indicators_{date}.parquet",
         "data/indicators/iv_skew_{date}.parquet",
@@ -66,12 +52,12 @@ MODULE_INFO = {
     "key_functions": [
         "aggregate_option_features", "compute_divergence",
         "compute_b_proxy_features", "compute_proxy_conduction",
-        "merge_features", "append_history",
+        "merge_features", "compute_box_features", "append_history",
     ],
     "preserved_features": [
         "A区近远月聚合(near_*/far_*)",
         "A区背离(term_slope_*/divergence_pattern/verdict/far_data_quality)",
-        "B区代理传导(proxy_*/PROXY_WEIGHTS硬编码)",
+        "B区代理传导(proxy_*/PROXY_WEIGHTS配置单源settings.json)",
         "NO_PROXY_CODES含518880(黄金不适用)",
         "v0.3.4: 现货池新增 share 列（份额），缺失时 NaN，不阻断",
         "v0.3.6: 新增 last_*/all_*/mid_oi_share/near_far_oi_coverage/n_expiries，旧列一个不删",
@@ -83,7 +69,7 @@ MODULE_INFO = {
         "文档与代码不一致(已核实): CHANGELOG 称 v0.3.5 新增 far_gex_share_v2(绝对值分母)，但 v0.2.19~v0.2.22 代码中均无此字段，勿据文档以为已实现",
         "v0.3.6: direction_score 持平/缺失记0（原记-1），方向分会变，_vote 为唯一投票入口",
         "v0.3.6: proxy_gamma_score 只取GEX符号不看量级，各代理同号时恒为±1.00，是设计取舍不是bug",
-        "PROXY_WEIGHTS是硬编码主观权重，报告必须标'未验证'",
+        "PROXY_WEIGHTS是主观权重（settings.json配置单源），报告必须标'未验证'",
         "append_history必须按(date, code)去重，同日重跑不重复",
         "_classify_expiry_bucket按标的分别分near/mid/far，不能全局分",
         "B区代理依赖A区先算完",
@@ -91,6 +77,40 @@ MODULE_INFO = {
         "v0.3.3: find_spot_file 按 data_date 过滤现货池，不一致报错",
         "v0.3.2: locate_indicators 指定date但文件不存在时返回None，禁止fallback最新文件",
         "v0.3.4: 现货池份额列走 load_spot_pool 的 else 分支自动 _safe_float，无需改函数；share 原始值写进 features_history，变化率在 04 算",
+        "v0.4.2: proxy_wall_state 三段分档——|score|<0.05整体钉区间、0.05~0.2略偏X(多数仍钉区间)、>=0.2偏X破位；"
+        "原<0.2一律钉区间会把515880的-0.10标成钉区间与负分数打架；只改文案不改墙分数值",
+        "v0.4.8(E12): proxy_skew/proxy_pcr 按有效观测数判缺失——有观测就输出(含真0)，"
+        "全部缺失才记None；原 `if sum != 0 else None` 把加权恰好为0的真实中性观测误记缺失，"
+        "下游分位/方向链路因此弃权",
+        "v0.4.9(E2): max_pain 认购/认沽损失公式对调修正——call 损失=max(k−Ki,0)、"
+        "put 损失=max(Ki−k,0)，旧版两式相反导致最大痛点选错；历史 max_pain 值须重算",
+        "v0.4.9(E4): term_near_far 只在同 option_type 内比较近远月 IV（优先 CALL，"
+        "不足 2 档用 PUT）；旧版跨 CALL/PUT 首尾相减把类型间天然 IV 差混进期限差；"
+        "旧格式无类型列时退回旧行为",
+        "v0.4.9(E16): gex_std 名义金额的 contract_multiplier 缺失或非正直接报错——"
+        "fillna(1) 会让名义金额低估约万倍、gex_std 虚高万倍",
+        "v0.4.10(P4): PROXY_WEIGHTS/DEFAULT_PROXY/NO_PROXY_CODES 改从 settings.json "
+        "严格加载（配置单源），不再硬编码；坏配置在导入期即抛 ConfigError 阻断，"
+        "权重数值与原硬编码完全一致，仅来源归一",
+        "v0.4.11(P5/N1): 新增 compute_box_features 箱体识别（仅close,W=20）——"
+        "band≤8%且|20日净涨幅|≤0.4×band且上下沿各≥2次贴沿判箱体；box_days连续天数；"
+        "幅度预测=band，寿命预测仅历史完结箱体≥3段取中位数否则None；"
+        "<20天全None标样本不足、20-59天置信低(冷启动)、≥60天正常；"
+        "用截至前一日历史算箱体避免当日自我参照；只增box_*列失败不阻断",
+        "v0.4.12(P6/N5): compute_proxy_conduction 新增 proxy_weight_coverage"
+        "（有数据代理权重和÷配置权重总和）；覆盖率<1时 proxy_confidence 追加"
+        "「降置信:权重覆盖X%」标注；无可用代理记0.0、商品类无权益代理记None；"
+        "黄金 NO_PROXY_CODES 明示维持不变",
+        "v0.4.13(接线1): 新增成交量PCR观测列 {near/mid/far}_pcr_vol/last_pcr_vol/"
+        "all_pcr_vol/pcr_vol/proxy_pcr_vol（put成交量÷call成交量，call量≤0→NaN）；"
+        "volume 列缺失（旧产物/测试fixture）时全部置NaN不阻断；"
+        "仅观测+分位+报告展示，不进方向投票/信号判定/回归控制变量/机制标签；"
+        "proxy_pcr_vol 沿用 E12 口径：有有效观测就输出(含真0)，全缺失才None",
+        "v0.4.16(F-B): skew_near 恒空修复——02 落盘 _expire_date 是短横线 isoformat"
+        "('2026-12-23')，iv_skew.expire_date 是紧凑串('20261223')，"
+        "aggregate_option_features 里直接 == 比对永不命中→skew_near 恒 NaN；"
+        "现两侧 replace('-','') 归一后 join。连带 term_near_far(F-A, 见 02 v0.3.9)"
+        "两列本是分位特征 04 PCT_FEATURES 成员，恒空＝两个情绪分位维度长期无输入",
     ],
 }
 # ================================================================
@@ -216,6 +236,14 @@ def _wall_state(spot, put_wall, call_wall):
 
 
 def _max_pain(g):
+    """最大痛点：让全部期权买方到期总损失最小的结算价 k。
+
+    v0.4.9(E2) 修正认购/认沽损失公式对调：
+    - 认购(Ki)在结算价 k 的内在价值 = max(k - Ki, 0)（k 高于行权价才值钱）；
+    - 认沽(Ki)在结算价 k 的内在价值 = max(Ki - k, 0)（k 低于行权价才值钱）。
+    旧版两式恰好写反（call 用 Ki-k、put 用 k-Ki），把实值方向整个颠倒，
+    选出的"痛点"系统性偏向错误一侧。修正后与业界 max pain 定义一致。
+    """
     if g.empty or "strike_price" not in g.columns:
         return np.nan
     strikes = sorted(g["strike_price"].dropna().unique())
@@ -225,8 +253,8 @@ def _max_pain(g):
     put = g[g["option_type_norm"] == "PUT"]
     best_k, best_pain = np.nan, float("inf")
     for k in strikes:
-        c_loss = float(((call["strike_price"] - k).clip(lower=0) * call["oi"]).sum())
-        p_loss = float(((k - put["strike_price"]).clip(lower=0) * put["oi"]).sum())
+        c_loss = float(((k - call["strike_price"]).clip(lower=0) * call["oi"]).sum())
+        p_loss = float(((put["strike_price"] - k).clip(lower=0) * put["oi"]).sum())
         pain = c_loss + p_loss
         if pain < best_pain:
             best_pain, best_k = pain, k
@@ -289,6 +317,21 @@ def _classify_moneyness_bucket(row):
             return "deep_otm"
     return "other"
 
+def _filter_iv_sentinels(sub: pd.DataFrame) -> pd.DataFrame:
+    """过滤 IV 反解边界哨兵值（0.0001 下界 / 3.0 上界）。
+
+    v0.4.14 新增：到期日附近 IV 反解常产出极端哨兵值，简单算术平均会被
+    严重拉偏（实测 20261223 510500 near 桶平值 IV 被两个 0.0001 从 0.15
+    拉到 0.075）。本函数在聚合前剔除这些非真实定价的合约行。
+
+    阈值选取：0.0001 是数据源最小精度哨兵；3.0（年化 300%）超出 ETF 期权
+    合理波动率上界，属反解失败残值。
+    """
+    if sub.empty or "iv" not in sub.columns:
+        return sub
+    mask = (sub["iv"] > 0.0002) & (sub["iv"] < 2.999)
+    return sub[mask]
+
 
 def aggregate_option_features(ind, skew, ts):
     if ind.empty:
@@ -301,6 +344,14 @@ def aggregate_option_features(ind, skew, ts):
         ind["moneyness"] = ind["strike_price"] / ind["spot_price"].replace(0, np.nan)
     ind["moneyness_bucket"] = ind.apply(_classify_moneyness_bucket, axis=1)
 
+    # 成交量PCR（接线1）：volume 缺失（旧产物/测试fixture）时整列置NaN，不阻断。
+    # 仅观测特征，不进方向投票/信号判定/回归控制变量。
+    has_vol = "volume" in ind.columns
+    if has_vol:
+        ind["_vol"] = pd.to_numeric(ind["volume"], errors="coerce").fillna(0.0)
+    else:
+        ind["_vol"] = np.nan
+
     rows = []
     for code, g in ind.groupby("underlying_code"):
         spot_series = g["spot_price"].dropna()
@@ -311,10 +362,20 @@ def aggregate_option_features(ind, skew, ts):
             sub = g[g["expiry_bucket"] == bucket]
             if sub.empty:
                 continue
-            atm = sub[sub["moneyness_bucket"] == "atm"]
+            # v0.4.14: 到期日闸——near 桶 dte < 0.005（约 1.8 天）时
+            # IV 反解崩溃，整体跳过该桶，避免污染下游分位与状态判定。
+            # far/mid 不受影响（dte 远大于阈值）。
+            if bucket == "near" and "dte" in sub.columns:
+                median_dte = float(sub["dte"].median()) if not sub["dte"].empty else 1.0
+                if median_dte < 0.005:
+                    row["near_expiry_skip"] = True
+                    continue
+            # v0.4.14: 过滤 IV 哨兵值后再聚合，防止 0.0001/3.0 拉偏均值。
+            sub_clean = _filter_iv_sentinels(sub)
+            atm = sub_clean[sub_clean["moneyness_bucket"] == "atm"]
             row[f"{bucket}_atm_iv"] = float(atm["iv"].mean()) if not atm.empty else np.nan
-            otm_put = sub[(sub["moneyness_bucket"].isin(["otm5", "otm10"])) & (sub["option_type_norm"] == "PUT")]
-            otm_call = sub[(sub["moneyness_bucket"].isin(["otm5", "otm10"])) & (sub["option_type_norm"] == "CALL")]
+            otm_put = sub_clean[(sub_clean["moneyness_bucket"].isin(["otm5", "otm10"])) & (sub_clean["option_type_norm"] == "PUT")]
+            otm_call = sub_clean[(sub_clean["moneyness_bucket"].isin(["otm5", "otm10"])) & (sub_clean["option_type_norm"] == "CALL")]
             row[f"{bucket}_otm_put_iv"] = float(otm_put["iv"].mean()) if not otm_put.empty else np.nan
             row[f"{bucket}_otm_call_iv"] = float(otm_call["iv"].mean()) if not otm_call.empty else np.nan
             if pd.notna(row[f"{bucket}_otm_put_iv"]) and pd.notna(row[f"{bucket}_otm_call_iv"]):
@@ -324,6 +385,9 @@ def aggregate_option_features(ind, skew, ts):
             put_oi = float(sub[sub["option_type_norm"] == "PUT"]["oi"].sum())
             call_oi = float(sub[sub["option_type_norm"] == "CALL"]["oi"].sum())
             row[f"{bucket}_pcr"] = put_oi / call_oi if call_oi > 0 else np.nan
+            put_vol = float(sub[sub["option_type_norm"] == "PUT"]["_vol"].sum())
+            call_vol = float(sub[sub["option_type_norm"] == "CALL"]["_vol"].sum())
+            row[f"{bucket}_pcr_vol"] = put_vol / call_vol if (has_vol and call_vol > 0) else np.nan
             row[f"{bucket}_gex"] = float(sub["gex_raw"].sum()) if "gex_raw" in sub.columns else np.nan
             put_wall, dist_put = _wall_oi(sub, "PUT", spot)
             call_wall, dist_call = _wall_oi(sub, "CALL", spot)
@@ -343,6 +407,9 @@ def aggregate_option_features(ind, skew, ts):
             l_put = float(last_sub[last_sub["option_type_norm"] == "PUT"]["oi"].sum())
             l_call = float(last_sub[last_sub["option_type_norm"] == "CALL"]["oi"].sum())
             row["last_pcr"] = l_put / l_call if l_call > 0 else np.nan
+            l_put_vol = float(last_sub[last_sub["option_type_norm"] == "PUT"]["_vol"].sum())
+            l_call_vol = float(last_sub[last_sub["option_type_norm"] == "CALL"]["_vol"].sum())
+            row["last_pcr_vol"] = l_put_vol / l_call_vol if (has_vol and l_call_vol > 0) else np.nan
             row["last_gex"] = float(last_sub["gex_raw"].sum()) if "gex_raw" in last_sub.columns else np.nan
             row["last_oi"] = float(last_sub["oi"].sum())
             row["last_expiry_date"] = str(last_sub["_expire_date"].iloc[0])
@@ -362,6 +429,9 @@ def aggregate_option_features(ind, skew, ts):
         all_put = float(g[g["option_type_norm"] == "PUT"]["oi"].sum())
         all_call = float(g[g["option_type_norm"] == "CALL"]["oi"].sum())
         row["all_pcr"] = all_put / all_call if all_call > 0 else np.nan
+        all_put_vol = float(g[g["option_type_norm"] == "PUT"]["_vol"].sum())
+        all_call_vol = float(g[g["option_type_norm"] == "CALL"]["_vol"].sum())
+        row["all_pcr_vol"] = all_put_vol / all_call_vol if (has_vol and all_call_vol > 0) else np.nan
         covered = sum(row.get(f"{b}_oi", 0) or 0 for b in ["near", "far"])
         row["near_far_oi_coverage"] = covered / total_oi if total_oi > 0 else np.nan
 
@@ -374,6 +444,9 @@ def aggregate_option_features(ind, skew, ts):
         call_oi = float(near_sub[near_sub["option_type_norm"] == "CALL"]["oi"].sum())
         put_oi = float(near_sub[near_sub["option_type_norm"] == "PUT"]["oi"].sum())
         row["pcr_oi"] = put_oi / call_oi if call_oi > 0 else np.nan
+        near_put_vol = float(near_sub[near_sub["option_type_norm"] == "PUT"]["_vol"].sum())
+        near_call_vol = float(near_sub[near_sub["option_type_norm"] == "CALL"]["_vol"].sum())
+        row["pcr_vol"] = near_put_vol / near_call_vol if (has_vol and near_call_vol > 0) else np.nan
         put_wall, dist_put = _wall_oi(near_sub, "PUT", spot)
         call_wall, dist_call = _wall_oi(near_sub, "CALL", spot)
         row["put_wall_oi"] = put_wall
@@ -383,7 +456,14 @@ def aggregate_option_features(ind, skew, ts):
         row["wall_state"] = _wall_state(spot, put_wall, call_wall)
         row["gex_raw_sum"] = float(g["gex_raw"].sum()) if "gex_raw" in g.columns else np.nan
         row["gex_weighted_sum"] = float(g["gex"].sum()) if "gex" in g.columns else np.nan
-        notional = float((g["oi"].fillna(0) * g["contract_multiplier"].fillna(1) * spot).sum())
+        # v0.4.9(E16): 乘数缺失/非正禁止用 1 顶替（真实乘数=10000，
+        # fillna(1) 会让名义金额低估约万倍、gex_std 虚高万倍），直接报错阻断。
+        _mult = pd.to_numeric(g["contract_multiplier"], errors="coerce")
+        if (_mult.isna() | (_mult <= 0)).any():
+            raise ValueError(
+                f"标的 {code} 存在 contract_multiplier 缺失或非正的行（E16 阻断）。"
+                "禁止用 1 顶替乘数，请补齐采集数据后重跑。")
+        notional = float((g["oi"].fillna(0) * _mult * spot).sum())
         row["gex_std"] = row["gex_weighted_sum"] / notional if notional > 0 else np.nan
         row["max_pain"] = _max_pain(g)
         row["has_option"] = 1
@@ -392,13 +472,29 @@ def aggregate_option_features(ind, skew, ts):
         if not skew.empty:
             exps = sorted(g["_expire_date"].dropna().astype(str).unique())
             if exps:
-                s = skew[(skew["underlying_code"] == code) & (skew["expire_date"].astype(str) == exps[0])]
+                # v0.4.16(F-B): expire_date 格式失配修复。02 落盘的 _expire_date
+                # 是短横线 isoformat('2026-12-23')，而 iv_skew 的 expire_date 是
+                # 紧凑串('20261223')，直接 == 比对永不命中 → skew_near 恒空。
+                # 现两侧统一去掉短横线归一后再 join（只影响本列，不动其它逻辑）。
+                _norm = lambda v: str(v).replace("-", "")
+                s = skew[(skew["underlying_code"] == code) &
+                         (skew["expire_date"].map(_norm) == _norm(exps[0]))]
                 if not s.empty:
                     sk = float(s.iloc[0]["iv_skew"])
         row["skew_near"] = sk
         tm = np.nan
         if not ts.empty:
-            t = ts[ts["underlying_code"] == code].sort_values("dte")
+            t = ts[ts["underlying_code"] == code]
+            # v0.4.9(E4): ts 每行带 option_type（02 按标的×类型分组产出）。
+            # 旧版不筛类型直接首尾相减，可能拿 CALL 近月减 PUT 远月，
+            # 把认购/认沽天然 IV 差混进期限差。现仅同类型内比较；
+            # 优先 CALL，无 CALL 用 PUT；旧格式无类型列时退回旧行为（向后兼容）。
+            if "option_type" in t.columns:
+                tc = t[t["option_type"] == "CALL"].sort_values("dte")
+                tp = t[t["option_type"] == "PUT"].sort_values("dte")
+                t = tc if len(tc) >= 2 else tp
+            else:
+                t = t.sort_values("dte")
             if len(t) >= 2:
                 tm = float(t.iloc[0]["iv"] - t.iloc[-1]["iv"])
         row["term_near_far"] = tm
@@ -488,9 +584,10 @@ def compute_proxy_conduction(weights: Dict[str, float], a_dict: Dict[str, Dict])
             "proxy_n": 0, "proxy_weights": "无可用代理",
             "proxy_gamma_score": None, "proxy_gamma_env": "代理无数据",
             "proxy_wall_score": None, "proxy_wall_state": "Wall缺失",
-            "proxy_skew": None, "proxy_pcr": None,
+            "proxy_skew": None, "proxy_pcr": None, "proxy_pcr_vol": None,
             "proxy_strength": "—", "proxy_direction": "无代理(不适用)",
             "proxy_confidence": "不适用",
+            "proxy_weight_coverage": 0.0,
         }
 
     total_w = sum(w for w, _, _ in items)
@@ -498,6 +595,14 @@ def compute_proxy_conduction(weights: Dict[str, float], a_dict: Dict[str, Dict])
     wall_score = 0.0
     skew_sum = 0.0
     pcr_sum = 0.0
+    # E12 修复（v0.4.8）：记录有效观测数，区分"真 0"与"全缺失"。
+    # 原输出 `if skew_sum != 0 else None` 把加权恰好为 0（各代理 skew 全 0
+    # 或正负相消）误记为缺失，下游分位/方向链路把真实中性观测当无数据弃权。
+    skew_n = 0
+    pcr_n = 0
+    # 接线1：成交量PCR加权累计（与 pcr 同口径，E12 有效观测数判缺失）
+    pcr_vol_sum = 0.0
+    pcr_vol_n = 0
     detail = []
 
     for w, code, f in items:
@@ -517,9 +622,15 @@ def compute_proxy_conduction(weights: Dict[str, float], a_dict: Dict[str, Dict])
         sk = f.get("near_skew")
         if pd.notna(sk):
             skew_sum += wn * sk
+            skew_n += 1
         pc = f.get("near_pcr")
         if pd.notna(pc):
             pcr_sum += wn * pc
+            pcr_n += 1
+        pcv = f.get("near_pcr_vol")
+        if pd.notna(pcv):
+            pcr_vol_sum += wn * pcv
+            pcr_vol_n += 1
 
         detail.append(f"{code}x{wn:.2f}[{ws}]")
 
@@ -533,8 +644,15 @@ def compute_proxy_conduction(weights: Dict[str, float], a_dict: Dict[str, Dict])
         genv = "多代理交织：方向不清"
         direction = "大盘beta多空交织：方向不清"
 
-    if abs(wall_score) < 0.2:
+    # v0.4.2: 三段分档。原 |score|<0.2 一律"整体钉区间"，
+    # 但 515880 实测 score=-0.10（10%权重代理破墙）被标钉区间，
+    # 文字与负分数打架。现 0.05~0.2 改标"略偏X(多数仍钉区间)"，
+    # 既承认加权偏移、又说明多数代理仍钉区间，文字与分数一致。
+    if abs(wall_score) < 0.05:
         wtxt = "整体钉区间"
+    elif abs(wall_score) < 0.2:
+        _side = "上" if wall_score > 0 else "下"
+        wtxt = f"略偏{_side}方(多数仍钉区间)({wall_score:+.2f})"
     elif wall_score > 0:
         wtxt = f"偏上方破位({wall_score:+.2f})"
     else:
@@ -544,6 +662,14 @@ def compute_proxy_conduction(weights: Dict[str, float], a_dict: Dict[str, Dict])
     confidence = ("间接传导·置信度低(多代理加权)" if n >= 2 else "仅1个代理·置信度最低")
     strength = "强" if n >= 2 else "弱"
 
+    # N5（P6）：权重覆盖率 = 有数据的代理权重和 ÷ 配置权重总和。
+    # 权重和 <1（部分代理缺数据被跳过）时降置信标注，让读者知道
+    # 加权结论只代表部分代理，不是完整配置。覆盖率本身落列可核对。
+    configured_w = sum(weights.values())
+    coverage = (total_w / configured_w) if configured_w > 0 else 0.0
+    if coverage < 1.0:
+        confidence += f"｜降置信:权重覆盖{coverage:.0%}(配置{configured_w:.2f}/可用{total_w:.2f})"
+
     return {
         "proxy_n": n,
         "proxy_weights": " ".join(detail),
@@ -551,11 +677,14 @@ def compute_proxy_conduction(weights: Dict[str, float], a_dict: Dict[str, Dict])
         "proxy_gamma_env": genv,
         "proxy_wall_score": round(wall_score, 3),
         "proxy_wall_state": wtxt,
-        "proxy_skew": round(skew_sum, 3) if skew_sum != 0 else None,
-        "proxy_pcr": round(pcr_sum, 3) if pcr_sum != 0 else None,
+        # E12：有有效观测就输出（含真 0），全部缺失才记 None
+        "proxy_skew": round(skew_sum, 3) if skew_n > 0 else None,
+        "proxy_pcr": round(pcr_sum, 3) if pcr_n > 0 else None,
+        "proxy_pcr_vol": round(pcr_vol_sum, 3) if pcr_vol_n > 0 else None,
         "proxy_strength": strength,
         "proxy_direction": direction,
         "proxy_confidence": confidence,
+        "proxy_weight_coverage": round(coverage, 3),
     }
 
 
@@ -570,6 +699,7 @@ def compute_b_proxy_features(spot, a_feat):
             "near_wall_state": r.get("near_wall_state"),
             "near_skew": r.get("near_skew"),
             "near_pcr": r.get("near_pcr"),
+            "near_pcr_vol": r.get("near_pcr_vol"),
         }
 
     a_codes = set(a_feat["code"].unique())
@@ -583,9 +713,10 @@ def compute_b_proxy_features(spot, a_feat):
                 "code": code, "proxy_n": 0, "proxy_weights": "商品类无权益代理",
                 "proxy_gamma_score": None, "proxy_gamma_env": "不适用",
                 "proxy_wall_score": None, "proxy_wall_state": "—",
-                "proxy_skew": None, "proxy_pcr": None,
+                "proxy_skew": None, "proxy_pcr": None, "proxy_pcr_vol": None,
                 "proxy_strength": "—", "proxy_direction": "无期权代理(不适用)",
                 "proxy_confidence": "不适用",
+                "proxy_weight_coverage": None,
             })
             continue
         weights = PROXY_WEIGHTS.get(code, DEFAULT_PROXY)
@@ -596,20 +727,26 @@ def compute_b_proxy_features(spot, a_feat):
     return pd.DataFrame(rows)
 
 
+_VOTE_FIELDS = ("ret20", "ret5", "mainnet", "ma5dist", "updays")
+
+
 def _vote(v):
-    """单项投票：>0 记 +1，<0 记 -1，持平或缺失记 0。
+    """单项投票：>0 记 +1，<0 记 -1，恰好持平记 0，**缺失返回 None（不投票）**。
 
     v0.3.6：原实现 `1 if v>0 else -1` 把持平和缺失都判成看空，
     导致 ret5=0 的标的白拿一张空头票（如 159516 被打到 -5）。
+    v0.3.7（真实性原则 2026-11-29）：缺失不再记 0 中性票——"不知道"
+    不等于"中性"，记 0 会稀释真实信号并让全缺失标的显得"方向中性"。
+    缺失项整票弃权，由 direction_score 按有效票数归一。
     """
     if v is None:
-        return 0
+        return None
     try:
         f = float(v)
     except Exception:
-        return 0
+        return None
     if pd.isna(f):
-        return 0
+        return None
     if f > 0:
         return 1
     if f < 0:
@@ -618,12 +755,17 @@ def _vote(v):
 
 
 def direction_score(row):
-    s = 0
-    s += _vote(row.get("ret20", 0))
-    s += _vote(row.get("ret5", 0))
-    s += _vote(row.get("mainnet", 0))
-    s += _vote(row.get("ma5dist", 0))
-    s += _vote(row.get("updays", 0))
+    """按有效票计算方向分；全缺失返回 ("数据不足", None)。
+
+    返回 (tag, score)。score 为有效票之和；n_valid 由 direction_n_valid 给出。
+    """
+    votes = [_vote(row.get(k)) for k in _VOTE_FIELDS]
+    valid = [v for v in votes if v is not None]
+    if not valid:
+        return "数据不足", None
+    s = sum(valid)
+    # 阈值沿用原口径（不按票数放大），缺失只体现在 n_valid 与全缺失分支，
+    # 避免"缺数据的标的因少一票反而更容易被判偏强"。
     if s >= 4:
         tag = "偏强"
     elif s >= 2:
@@ -637,6 +779,11 @@ def direction_score(row):
     return tag, s
 
 
+def direction_n_valid(row) -> int:
+    """有效投票项数（0~5），供报告标注「有效票 N/5」。"""
+    return sum(1 for k in _VOTE_FIELDS if _vote(row.get(k)) is not None)
+
+
 def merge_features(spot, opt_feat):
     spot = spot.copy()
     spot["has_option"] = spot["code"].isin(opt_feat["code"].unique()).astype(int) if not opt_feat.empty else 0
@@ -647,14 +794,178 @@ def merge_features(spot, opt_feat):
         merged = spot.copy()
     tags = merged.apply(direction_score, axis=1)
     merged["direction_tag"] = [t[0] for t in tags]
+    # 全缺失时为 None → 落成 NaN，报告渲染「—」而非伪造 0 分
     merged["direction_score"] = [t[1] for t in tags]
+    # v0.3.7: 有效票数（0~5），供报告标注「有效票 N/5」，让读者知道分有多可信
+    merged["direction_n_valid"] = merged.apply(direction_n_valid, axis=1)
     return merged
+
+
+def attach_margin_columns(merged: pd.DataFrame, data_date: str) -> pd.DataFrame:
+    """把两融客观指标并入特征表，使其进入 features_history 长表。
+
+    动机（2026-11-23）：两融原先只落在 structure_{date}.parquet 按日快照里，
+    从未进历史长表 → 04 拿不到历史序列算不了分位、05 拿不到面板做不了检验、
+    07 也就无从追踪其命中率。根因是「没入库」而非「顺序靠后」。
+
+    非破坏保证：
+    - **只增列不改列**：新增 margin_* 列，现有任何列一个字节都不动；
+    - 下游 04/05/07 对不存在的列一律自动跳过，故本函数失败也不影响主流程；
+    - 两融缺文件/未披露时留 NaN，不填充、不反推（诚实降级）；
+    - 口径复用 common.margin_data.compute_margin_metrics（按全局交易日历
+      对齐后位移，避免深市晚披露导致「5日」窗口静默错位）。
+    """
+    try:
+        from common.margin_data import load_margin_panel, compute_margin_metrics
+        panel = compute_margin_metrics(load_margin_panel())
+        if panel.empty:
+            print("[两融] 无可用面板，margin_* 列留空（不阻断）")
+            return merged
+        cols = [c for c in ("margin_balance", "margin_buy", "margin_repay",
+                            "margin_deleverage_5d", "margin_repay_buy_ratio",
+                            "margin_source")
+                if c in panel.columns]
+        sub = panel[panel["date"] == str(data_date)][["code"] + cols].copy()
+        if sub.empty:
+            print(f"[两融] {data_date} 无数据（可能尚未披露），margin_* 列留空")
+            return merged
+        sub["code"] = sub["code"].astype(str)
+        out = merged.copy()
+        out["code"] = out["code"].astype(str)
+        # 只补新列：若已存在同名列（重跑）先丢弃再合并，避免 _x/_y 后缀
+        out = out.drop(columns=[c for c in cols if c in out.columns], errors="ignore")
+        out = out.merge(sub, on="code", how="left")
+        n_ok = int(out["margin_deleverage_5d"].notna().sum()) if "margin_deleverage_5d" in out.columns else 0
+        print(f"[两融] 已并入历史特征：{len(sub)} 个标的有明细，{n_ok} 个可算5日变化率")
+        return out
+    except Exception as e:
+        print(f"[提示] 两融列并入失败（不影响期权与现货）: {type(e).__name__}: {e}")
+        return merged
+
+
+def compute_box_features(history: pd.DataFrame, today_codes, data_date: str) -> pd.DataFrame:
+    """N1（P5）：现货价格箱体识别 + 震荡幅度/持续时间预测（仅用 close，W=20）。
+
+    业务定位：对「无期权结构的现货」也能给出震荡区间判断——用最近20个交易日
+    的高低点界定箱体，预测后续震荡幅度（band）与可能持续时长（历史完结箱体中位数）。
+
+    箱体判定（三条件同时成立，逐日滚动）：
+    - band = (20日max − 20日min) / ((max+min)/2) × 100 ≤ 8%（区间够窄）；
+    - |20日净涨幅| ≤ 0.4×band（没有单边趋势，净位移小于区间四成）；
+    - 距上沿≤15%带宽、距下沿≤15%带宽的收盘各≥2次（上下沿都被反复测试）。
+
+    门槛与置信（用户定案：20天起算）：
+    - 历史<20天：全列 None / box_state="样本不足"，不伪造区间；
+    - 20–59天：box_conf="低(冷启动)"；≥60天：box_conf="正常"。
+
+    预测：
+    - box_amp_pred = 当前 band（震荡幅度预测，%）；
+    - box_life_pred = 历史「完结箱体」持续天数中位数（仅≥3段才给，否则 None）；
+      完结箱体 = 一段连续 is_box=True 且其后出现 is_box=False（已破箱）。
+    - box_days = 截至当日连续满足箱体的天数（0 表示当日非箱体）。
+
+    非破坏保证：只增 box_* 列，现有任何列一个字节不动；history 缺 close 或
+    为空时返回空表，run() 自动跳过。box_conf 按全局历史天数计（与 04/05 冷启动
+    口径一致），非按单标的。
+    """
+    codes = [str(c) for c in today_codes]
+    out = pd.DataFrame({"code": codes})
+    out["box_state"] = "样本不足"
+    for c in ("box_band_pct", "box_days", "box_amp_pred", "box_life_pred"):
+        out[c] = np.nan
+    out["box_conf"] = "样本不足"
+    if history is None or history.empty or "close" not in history.columns:
+        return out
+    hist = history.copy()
+    hist["code"] = hist["code"].astype(str)
+    hist["date"] = hist["date"].astype(str)
+    n_days_global = int(hist["date"].nunique())
+    if n_days_global < 20:
+        return out  # 全列保持样本不足
+    conf = "正常" if n_days_global >= 60 else "低(冷启动)"
+    W = 20
+    rows = {}
+    for code in codes:
+        g = hist[hist["code"] == code].sort_values("date")
+        c = pd.to_numeric(g["close"], errors="coerce").values.astype(float)
+        n = len(c)
+        if n < W:
+            rows[code] = {"box_state": "样本不足", "box_conf": "样本不足"}
+            continue
+        s = pd.Series(c)
+        hi = s.rolling(W, min_periods=W).max()
+        lo = s.rolling(W, min_periods=W).min()
+        mid = (hi + lo) / 2.0
+        band = (hi - lo) / mid.replace(0, np.nan) * 100.0
+        net = (s / s.shift(W - 1) - 1.0).abs() * 100.0
+        bw = hi - lo
+        near_hi = (hi - s) <= 0.15 * bw
+        near_lo = (s - lo) <= 0.15 * bw
+        cnt_hi = near_hi.rolling(W, min_periods=W).sum()
+        cnt_lo = near_lo.rolling(W, min_periods=W).sum()
+        is_box = ((band <= 8.0) & (net <= 0.4 * band)
+                  & (cnt_hi >= 2) & (cnt_lo >= 2)).fillna(False).values
+        # 连续满足天数（截至每日）
+        streak = np.zeros(n, dtype=int)
+        run_len = 0
+        for i in range(n):
+            run_len = run_len + 1 if is_box[i] else 0
+            streak[i] = run_len
+        # 历史完结箱体段长（is_box=True 连续段且其后有 False）
+        completed = []
+        i = 0
+        while i < n:
+            if is_box[i]:
+                j = i
+                while j < n and is_box[j]:
+                    j += 1
+                if j < n:  # 段后出现非箱体 → 已完结
+                    completed.append(j - i)
+                i = j
+            else:
+                i += 1
+        life_pred = float(np.median(completed)) if len(completed) >= 3 else np.nan
+        last = n - 1
+        if bool(is_box[last]):
+            state = "箱体"
+            band_val = float(band.iloc[last])
+            days_val = int(streak[last])
+            amp_val = band_val
+        else:
+            state = "非箱体"
+            band_val = float(band.iloc[last]) if pd.notna(band.iloc[last]) else np.nan
+            days_val = 0
+            amp_val = np.nan
+        rows[code] = {
+            "box_state": state, "box_band_pct": band_val, "box_days": days_val,
+            "box_amp_pred": amp_val, "box_life_pred": life_pred, "box_conf": conf,
+        }
+    for col in ("box_state", "box_band_pct", "box_days", "box_amp_pred", "box_life_pred", "box_conf"):
+        out[col] = out["code"].map(lambda cc: rows.get(cc, {}).get(col, np.nan if col != "box_state" else "样本不足"))
+    return out
 
 
 def append_history(today, history_path):
     history_path.parent.mkdir(parents=True, exist_ok=True)
     if history_path.exists():
         hist = pd.read_parquet(history_path)
+        # v0.3.9: 落列前两道校验（技术债 #6 机制化）。
+        # 用 find_collisions（查询式，返回名单）而非 check_new_columns（守卫式，抛异常）：
+        # 历史主表被 04/05/05b/06/07 全链依赖，撞名中断写入的代价高于一次告警，
+        # 故此处**只告警不阻断**。若要"撞名即失败"请用 check_new_columns（见单测）。
+        #   ① 撞名：本次新增列与历史列同名 → parquet 同名列会被静默顶掉；
+        #   ② 未知前缀：新增列带全新前缀 → 提示同步更新 columns.FEATURE_PREFIXES。
+        try:
+            from common.columns import find_collisions, unknown_prefix_columns
+            _new_cols = [c for c in today.columns if c not in hist.columns]
+            _hits = find_collisions(hist.columns, _new_cols)
+            if _hits:
+                print(f"[警告] 新增列与历史列撞名（可能静默覆盖）: {_hits}")
+            _unk = unknown_prefix_columns(_new_cols)
+            if _unk:
+                print(f"[提示] 新增列出现未知前缀（请更新 columns.FEATURE_PREFIXES）: {_unk}")
+        except Exception as e:
+            print(f"[提示] 列名校验未执行（不影响写入）: {type(e).__name__}: {e}")
         hist = hist[~((hist["date"] == today["date"].iloc[0]) & (hist["code"].isin(today["code"])))]
         combined = pd.concat([hist, today], ignore_index=True, sort=False)
     else:
@@ -768,6 +1079,15 @@ def run(raw_dir, indicators_dir, features_dir, data_date, spot_file=None):
 
     merged = merge_features(spot, opt_feat)
 
+    # v0.4.4: 透传 02 落下的利率标注（rf_label/rf_used），使历史表逐日记录
+    # 该日 GEX 实际用的是真实验证利率还是估算利率，供评分卡真实性统计。
+    for _c in ("rf_label", "rf_used"):
+        if _c in ind.columns:
+            _v = ind[_c].dropna()
+            merged[_c] = _v.iloc[0] if len(_v) else ("estimated" if _c == "rf_label" else np.nan)
+        else:
+            merged[_c] = "estimated" if _c == "rf_label" else np.nan
+
     if not opt_feat.empty:
         b_proxy = compute_b_proxy_features(spot, opt_feat)
         if not b_proxy.empty:
@@ -775,6 +1095,25 @@ def run(raw_dir, indicators_dir, features_dir, data_date, spot_file=None):
             n_proxy = int((b_proxy["proxy_n"] > 0).sum())
             n_no = int((b_proxy["proxy_n"] == 0).sum())
             print(f"[代理] B区 {len(b_proxy)} 个，有代理 {n_proxy} 个，无代理 {n_no} 个")
+
+    # v0.4.3: 两融客观指标并入历史长表（只增列，失败不阻断）。
+    # 目的是让 04 分位 / 05 检验 / 07 命中率从今日起就开始积累两融样本，
+    # 不必等 60 天后才补建管道（那时前面的历史已永久缺失）。
+    merged = attach_margin_columns(merged, data_date)
+
+    # N1(P5): 现货箱体识别 + 幅度/时长预测（仅 close，W=20，只增 box_* 列）。
+    # 用截至前一日的历史算箱体，避免当日收盘自我参照；失败不阻断主流程。
+    try:
+        history_file = feat_path / "features_history.parquet"
+        hist_for_box = pd.read_parquet(history_file) if history_file.exists() else pd.DataFrame()
+        box = compute_box_features(hist_for_box, merged["code"].tolist(), data_date)
+        if not box.empty:
+            merged = merged.merge(box, on="code", how="left")
+            n_box = int((merged["box_state"] == "箱体").sum())
+            n_insuf = int((merged["box_state"] == "样本不足").sum())
+            print(f"[箱体] {len(box)} 个标的：箱体 {n_box} 个，样本不足 {n_insuf} 个")
+    except Exception as e:
+        print(f"[提示] 箱体列并入失败（不影响期权与现货）: {type(e).__name__}: {e}")
 
     merged["date"] = data_date
     merged["script_version"] = MODULE_INFO["version"]

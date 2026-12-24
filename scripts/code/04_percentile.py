@@ -23,9 +23,17 @@ from typing import List
 import numpy as np
 import pandas as pd
 
-SCRIPT_VERSION = "0.2.5"
+SCRIPT_VERSION = "0.2.9"
 
-PCT_FEATURES = ['atm_iv', 'hv', 'iv_hv_ratio', 'pcr_oi', 'gex_std', 'dist_put_pct', 'dist_call_pct', 'skew_near', 'term_near_far', 'chg', 'ret5', 'ret20', 'ret60', 'volratio', 'turnover', 'mainnet', 'ma5dist', 'amount', 'share_chg_5d']
+PCT_FEATURES = ['atm_iv', 'hv', 'iv_hv_ratio', 'pcr_oi', 'gex_std', 'dist_put_pct', 'dist_call_pct', 'skew_near', 'term_near_far', 'chg', 'ret5', 'ret20', 'ret60', 'volratio', 'turnover', 'mainnet', 'ma5dist', 'amount', 'share_chg_5d',
+                # v0.2.6: 两融进分位。此前两融只在 05b 当二元否决开关
+                # （绝对阈值 0.60），从未有历史分位——无法回答「当前去杠杆
+                # 速度在该标的历史上算不算极端」。列由 03 v0.4.3 注入历史长表；
+                # 列不存在时 compute_for_code 自动置 NaN，不影响既有特征。
+                'margin_deleverage_5d',
+                # 接线1（03 v0.4.13）：成交量PCR进分位。仅观测，不进信号判定；
+                # 历史无此列时 compute_for_code 自动置 NaN，不影响既有特征。
+                'near_pcr_vol', 'far_pcr_vol', 'pcr_vol', 'proxy_pcr_vol']
 
 # v0.2.3: 窗口与门槛改为从 settings.json 读取（此前硬编码，改配置不生效）。
 # 用严格加载：配置损坏时抛错退出，不静默回退默认值。
@@ -56,7 +64,7 @@ _load_thresholds()
 # ============ MODULE_INFO（update_map.py 读取，勿删）============
 MODULE_INFO = {
     "name": "04_percentile.py",
-    "version": "0.2.5",
+    "version": SCRIPT_VERSION,
     "inputs": ["data/features/features_history.parquet"],
     "outputs": ["data/features/features_pct_{date}.parquet"],
     "key_functions": ["compute_for_code", "compute_derived", "_pct_of", "share_signal_of"],
@@ -66,9 +74,15 @@ MODULE_INFO = {
         "v0.2.4: 价格持平(ret5==0)且份额显著变动时判横盘吸筹/横盘派发，不再落空成无显著信号",
         "首日所有变化率全NaN是正常，第2天volratio_trend有值，第6天diff(5)有值",
         "分位窗口252，另有60/120辅助，MIN_SAMPLE=60标cold_start",
-        "_pct_of要求至少10个有效值才返回，否则NaN",
+        "_pct_of要求至少10个有效值才返回，否则NaN；"
+        "current 本身为 NaN 时同样返回 NaN（不返回 0 分位）；"
+        "有效值里 NaN 先剔除再比较，故分位样本量=非空历史值数，"
+        "不等于历史天数（冷启动期两者差异大，勿混用）",
         "v0.2.1: share_chg_5d 进 PCT_FEATURES；share_signal 四象限阈值 |share_chg_5d|<3% 记噪声",
         "v0.2.1: share 原始值来自 03，04 只算变化率和信号，不回写 features_history",
+        "v0.2.9(接线1): PCT_FEATURES 追加 near_pcr_vol/far_pcr_vol/pcr_vol/proxy_pcr_vol"
+        "（03 v0.4.13 产出的成交量PCR）；仅观测分位，不进信号判定；"
+        "历史无此列自动置NaN；分位样本量同样受 _pct_of 至少10个有效值约束",
     ],
 }
 # ================================================================

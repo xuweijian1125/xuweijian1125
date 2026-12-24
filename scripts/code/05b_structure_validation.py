@@ -39,7 +39,7 @@ from typing import Any, Dict, List, Optional
 import numpy as np
 import pandas as pd
 
-SCRIPT_VERSION = "0.1.7"
+SCRIPT_VERSION = "0.1.13"
 
 # ============ 结构标签阈值（看到结果前写死；改阈值请打时间戳）============
 STRUCTURE_THRESHOLDS = {'iv_chg_high_pct': 0.9, 'iv_chg_low_pct': 0.6, 'term_slope_flat_pct': 0.7, 'liquid_ratio_min': 0.5, 'mechanical_gamma_conc': 0.3, 'mechanical_oi_top_pct': 0.1, 'mechanical_round_tol': 0.05, 'abs_far_iv_high': 0.01, 'abs_near_iv_low': 0.005, 'abs_event_both': 0.015, 'share_chg_high': 0.05}
@@ -67,7 +67,7 @@ LABEL_MEANING = {
 # ============ MODULE_INFO ============
 MODULE_INFO = {
     "name": "05b_structure_validation.py",
-    "version": "0.1.7",
+    "version": SCRIPT_VERSION,
     "inputs": [
         "data/features/features_history.parquet",
         "data/indicators/indicators_{date}.parquet（可选）",
@@ -289,19 +289,43 @@ def _parse_lt(t: str) -> Optional[str]:
 
 
 def _mark_contract_liquidity(df: pd.DataFrame) -> pd.DataFrame:
+    """标记合约流动性。v0.1.9（真实性原则 2026-11-29）：缺失不再冒充不合格。
+
+    旧版 volume/oi 缺失 fillna(0) → 判成"流动性差"，末笔时间缺失 fillna(True)
+    → 当"数据新鲜"。前者把"不知道成交量"误判成"没人交易"，
+    后者把"不知道时效"当成"刚到"，两者都是静默顶替。
+    现在：数据缺失 → 该合约流动性**未知**（NaN），不计入"有流动性"也不判"无流动性"；
+    时效缺失 → 不阻断但单独记录，不冒充新鲜。
+    """
     df = df.copy()
-    vol = pd.to_numeric(df.get("volume"), errors="coerce").fillna(0)
-    oi = pd.to_numeric(df.get("oi"), errors="coerce").fillna(0)
+    vol = pd.to_numeric(df.get("volume"), errors="coerce")
+    oi = pd.to_numeric(df.get("oi"), errors="coerce")
 
     lt_col = _find_time_col(df)
     if lt_col is not None:
         lt_norm = df[lt_col].apply(_parse_lt)
-        lt_ok = lt_norm.apply(lambda x: (x is not None) and (x >= "14:55:00"))
-        lt_ok = lt_ok.fillna(True)  # 时间缺失不阻断
+        # 时效三态：True=新鲜 / False=过旧(否决) / None=未知(不否决但记账)
+        time_state = lt_norm.apply(
+            lambda x: True if (x is not None and x >= "14:55:00")
+            else (False if x is not None else None)
+        )
     else:
-        lt_ok = pd.Series(True, index=df.index)
+        time_state = pd.Series([None] * len(df), index=df.index)
 
-    df["is_liquid"] = (vol >= 10) & (oi >= 100) & lt_ok
+    known = vol.notna() & oi.notna()
+    liquid_known = (vol >= 10) & (oi >= 100)
+    out = []
+    for i in range(len(df)):
+        if not bool(known.iloc[i]):
+            out.append(float("nan"))          # 缺数据 → 流动性未知
+        elif time_state.iloc[i] is False:
+            out.append(False)                  # 时效过旧 → 不合格
+        else:
+            out.append(bool(liquid_known.iloc[i]))
+    # 用 object 承载 True/False/NaN 三态，避免 bool 列把 NaN 转成 False
+    df["is_liquid"] = pd.Series(out, index=df.index, dtype="object")
+    df["liq_time_unknown"] = pd.Series(
+        [t is None for t in time_state], index=df.index, dtype=bool)
     return df
 
 
@@ -367,11 +391,22 @@ def _aggregate_contract_flags(indicators: pd.DataFrame) -> pd.DataFrame:
     ind = _mark_contract_liquidity(indicators)
     ind = _mark_mechanical_hedge(ind)
 
+    # v0.1.9: is_liquid 为三态（True/False/NaN），必须显式计数：
+    # 分母只算"可判定"的合约，未知合约不进分母也不进分子，
+    # 全部未知时 liquid_ratio=NaN（渲染「—」）而非 0（冒充"全都不流动"）。
+    def _flag(v):
+        if v is True:
+            return 1
+        if v is False:
+            return 0
+        return None
+
+    ind["_liq"] = ind["is_liquid"].apply(_flag)
     liquid = ind.groupby("underlying_code").agg(
-        n_contracts=("is_liquid", "size"),
-        n_liquid=("is_liquid", "sum"),
+        n_known=("_liq", "count"),          # 非空计数=可判定合约数
+        n_liquid=("_liq", "sum"),           # 其中判定为流动的
     ).reset_index()
-    liquid["liquid_ratio"] = liquid["n_liquid"] / liquid["n_contracts"].replace(0, np.nan)
+    liquid["liquid_ratio"] = liquid["n_liquid"] / liquid["n_known"].replace(0, np.nan)
 
     mech = ind.groupby("underlying_code")["mechanical_flag"].any().reset_index()
     mech.columns = ["underlying_code", "mechanical_flag"]
@@ -722,6 +757,10 @@ def compute_structure_labels(
         })
         r_mech = r.to_dict()
         r_mech.update(mf)
+        # v0.1.9: 透传两融5日变化的历史分位（由 04 v0.2.6 产出，需60+交易日）。
+        # 供 mechanism_state 的可选分位口径使用；默认开关关闭时不产生影响。
+        # 缺列时给 NaN，机制层自动回退绝对阈值口径。
+        r_mech["margin_deleverage_5d_pct"] = r.get("margin_deleverage_5d_pct", np.nan)
         # v0.1.7: 机制状态层（规则版）并入本表，不新建独立管线。
         # 只新增 mech_* 列，不改上面任何既有列与 structure_label 判定。
         row.update(_mech_state_of(r_mech))
@@ -905,7 +944,7 @@ def stratified_event_study(events_lag: pd.DataFrame) -> pd.DataFrame:
 def conditional_hit_rate(events_lag: pd.DataFrame,
                          features: pd.DataFrame,
                          horizon: int = 5) -> pd.DataFrame:
-    """A_forward 东风 × 现货信号（direction_tag）一致时的胜率。"""
+    """A_forward 东风 × 现货信号一致时的胜率（方向仅认偏强/偏弱，其余含"数据不足"一律排除）。"""
     if events_lag.empty or "direction_tag" not in features.columns:
         return pd.DataFrame()
 
@@ -922,11 +961,19 @@ def conditional_hit_rate(events_lag: pd.DataFrame,
         hits, total = 0, 0
         for _, r in sub.iterrows():
             tag = str(tag_map.get((r["code"], r["date"]), "") or "")
+            # v0.1.12（真实性原则 2026-11-29）：改为**白名单三值判定**。
+            # v0.1.10 只是 `startswith("数据不足")` 单值排除，属"打补丁"写法：
+            # 03 将来若新增第四种非方向标签（如"震荡"），仍会落入 else 分支
+            # 被当成 neutral 静默丢弃，同类 bug 复发。现改为：只有明确落在
+            # 偏强/偏弱两类才计入；空值与任何未知标签（含"数据不足"）一律排除，
+            # 于是未来新标签默认安全（不会污染命中率），变化可被本函数直接忽略。
             signal_dir = (
                 "bullish" if tag.startswith("偏强") else
                 "bearish" if tag.startswith("偏弱") else
-                "neutral"
+                None
             )
+            if signal_dir is None:
+                continue
             if signal_dir != direction:
                 continue
             ret = _num(r.get(f"fwd_ret_{horizon}d"))

@@ -29,6 +29,23 @@ VERIFY_SCRIPTS = [
     ("评分口径一致性", "verify_gex_scale_fix.py"),
     ("期权定价公式", "verify_bs_fix.py"),
     ("配置生效与保护", "verify_config_fix.py"),
+    # v0.2.78：用户要求单列此项。05 的 B区代理假设（H1-H4）与提前量扫描
+    # 原先只有合成数据的单测覆盖，若在真实数据上崩溃，单测仍全绿、
+    # 体检也只显示「测试通过」——而这条验证链路其实已断却无人知晓。
+    ("B区验证链路可运行", "verify_b_proxy_pipeline.py"),
+    # v0.2.79（用户指出的第3条）：02 的模块常量 RISK_FREE_RATE=0.0 只是兜底，
+    # 运行时被真实利率覆盖并写入 rf_used 列。但此前无任何检查验证
+    # 「实际入模值 == 该日真实披露值」。功能测试通过 ≠ 这个口径通过。
+    ("利率入模一致性", "verify_rate_consistency.py"),
+    # v0.2.79（用户指出的第5条）：双目录机制下，改了 code/ 没发布时，
+    # 体检测的是工作目录、线上跑的是 releases/ 副本，结论会错配。
+    ("双目录一致性", "verify_dual_dir_consistency.py"),
+    # v0.3.1（用户确认）：期权方向层是核心功能（方向判断从现货主导改为期权主导），
+    # 但只有合成数据单测覆盖。真实数据故障会被两处静默掩盖：
+    #   ① 06r 用 try/except 包住导入，模块坏时整段消失不报错
+    #   ② 分位全 NaN 时报告显示"样本不足"，看似正常实则计算失败
+    # 本项能区分「样本不足」与「算不出来」这两种情况。
+    ("期权方向链路可运行", "verify_option_direction.py"),
 ]
 
 
@@ -54,7 +71,8 @@ def _current_version() -> str:
     f = PROJECT_ROOT / "releases" / "current.txt"
     if f.exists():
         try:
-            return f.read_text(encoding="utf-8").strip()
+            # BOM 防护：同 tech_profile/run_backfill，避免版本号带 \ufeff
+            return f.read_text(encoding="utf-8-sig").strip()
         except Exception:
             return "（读取失败）"
     return "（未启用版本隔离）"
@@ -144,7 +162,16 @@ def write_report(results: list[tuple[str, bool, str]],
 
     if exit_code == 0:
         verdict = f"✅ 全部通过（{passed}/{total}）"
-        advice = "系统计算逻辑正常，可以放心出日报。"
+        # v0.2.79（用户指出的第4条）：原advice写「可以放心出日报」过强。
+        # 体检只覆盖代码逻辑与数值口径，不覆盖行情数据正确性、
+        # 日报文本口径、数据新鲜度。说「放心」会让人误以为
+        # 前几轮发现的那类文本口径问题也被覆盖了。
+        advice = ("**代码逻辑与数值口径通过。** 但本体检不覆盖："
+                  "① 行情数据本身是否正确（通达信导出可能有缺漏/重复）；"
+                  "② 日报文本口径（一句话与信号清单是否同源、安全垫/崩溃价表述）；"
+                  "③ 数据新鲜度与完整性；"
+                  "④ 07 命中率等统计结论的可信度（需样本达门槛）。"
+                  "出日报前仍建议抽查当日一句话与信号清单是否一致。")
     elif exit_code == 2:
         verdict = "⚠️ 未能执行（环境缺依赖）"
         advice = "先按下方提示装好依赖，再重新体检。"
@@ -190,7 +217,10 @@ def write_report(results: list[tuple[str, bool, str]],
     lines += [
         "## 说明\n",
         "- 功能测试项数由 pytest 实际统计，不写死；新增测试会自动计入。",
-        "- 三个数值验证脚本位于 tests/，缺失会记为未通过（属文件缺失，非逻辑错误）。",
+        f"- 数值/链路验证脚本位于 tests/（当前 {len(VERIFY_SCRIPTS)} 个），"
+        "缺失会记为未通过（属文件缺失，非逻辑错误）。",
+        "- 「B区验证链路可运行」用当天真实数据跑一次 05 的 H1-H4 与提前量扫描，"
+        "只验证链路能跑通，不判断假设是否成立（那由样本量达标后自动决定）。",
         "- 本报告只反映代码逻辑与数值口径，不代表行情数据本身正确。",
         "",
         "---\n",
@@ -320,7 +350,8 @@ def main() -> int:
     if passed == total:
         _hr("-")
         print(f"  全部通过（{passed}/{total}）")
-        print("  系统计算逻辑正常，可以放心出日报。")
+        print("  代码逻辑与数值口径通过。")
+        print("  未覆盖：行情数据正确性 / 日报文本口径 / 数据新鲜度 / 统计结论可信度。")
         _hr("-")
         print()
         _announce_report(write_report(results, details, started, 0))

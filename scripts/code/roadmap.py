@@ -240,17 +240,32 @@ def _items(root: Path) -> List[Dict[str, Any]]:
         "intent": "验证份额信号有无预测力；需share_chg_5d(第6天起)+T+5未来收益，故第11个交易日才可评",
         "gate": "第11个交易日（6+5）",
         "done": n_share > 0,
-        "now": f"share_divergence 样本 {n_share} 条；{gap(11)}",
+        "now": (f"share_divergence 样本 {n_share} 条；"
+                f"数据门槛已满足（{days}/11 天）"),
     })
+
+    # D2：07 各维度命中率**可信**
+    #
+    # v0.2.79 修正（用户 2026-11-29 指出的最硬问题）：
+    # 原实现的 done 只检查 3 个维度（direction_tag / wall_state /
+    # share_divergence），漏掉 gex_std_sign 与 momentum_decay；
+    # 但展示的 now 却列了 5 个维度。结果 gex_std_sign=0、momentum_decay=0
+    # 时仍判「已达成」，与本条自己的门槛「每维度 ≥20 条」直接矛盾。
+    # 「可信」的门槛必须**全部维度**达标，一个维度为 0 就不可信。
+    D2_DIMS = ("direction_tag", "wall_state", "gex_std_sign",
+               "momentum_decay", "share_divergence")
+    D2_MIN = 20
+    d2_n = {d: _scorecard_n(root, d) for d in D2_DIMS}
+    d2_ok = [d for d in D2_DIMS if d2_n[d] >= D2_MIN]
+    d2_bad = [d for d in D2_DIMS if d2_n[d] < D2_MIN]
     out.append({
         "id": "D2", "name": "07 各维度命中率可信", "phase": "近期",
         "intent": "命中率需≥20条样本才可信（07自身文案门槛），当前direction/wall虽已出数但样本不足",
-        "gate": "每维度 ≥20 条命中记录",
-        "done": all(_scorecard_n(root, d) >= 20
-                    for d in ("direction_tag", "wall_state", "share_divergence")),
-        "now": " / ".join(f"{d}={_scorecard_n(root, d)}"
-                          for d in ("direction_tag", "wall_state",
-                                  "gex_std_sign", "momentum_decay", "share_divergence")),
+        "gate": f"每维度 ≥{D2_MIN} 条命中记录（全部 {len(D2_DIMS)} 维）",
+        "done": len(d2_bad) == 0,
+        "now": (" / ".join(f"{d}={d2_n[d]}" for d in D2_DIMS)
+                + f"；{len(d2_ok)}/{len(D2_DIMS)} 维达 {D2_MIN} 条"
+                + (f"，未达标：{'、'.join(d2_bad)}" if d2_bad else "")),
     })
     ms_need = int(th.get("min_sample", 60))
     out.append({
@@ -300,22 +315,39 @@ def _items(root: Path) -> List[Dict[str, Any]]:
         "done": _col_produced(root, struct, "mech_homogeneity"),
         "now": f"已产出={_col_produced(root, struct, 'mech_homogeneity')}；{gap(309)}",
     })
-    rmin = _regime_min(root)
-    # 展示各状态历史累计观测数，让"稀有"具体可见，而非只给一个最小值
+    # M5：最稀有状态累计观测
+    #
+    # v0.2.79 修正（用户 2026-11-29 指出）：
+    # 原 now 写「最稀有状态累计观测=0（buffer=229 amplify=5 ...）」，
+    # 但括号里四个状态都出现了、最少是 amplify=5，与「=0」直接打架。
+    # 根因是 `_regime_min` 按「含未出现状态计 0」计算（regime_counts 会
+    # 补齐所有枚举状态），而展示只列了出现过的状态。
+    #
+    # 修法：两者都列，且把准入判据说明白——
+    #   - 已出现状态中的最小值（这才是 SVAR 准入关心的）
+    #   - 是否存在从未出现的状态（列出名字，而不是含糊写 0）
     _rc = _regime_counts_all(root)
+    rmin_present = 0
+    absent_states = []
+    _detail = "无状态数据"
     if _rc is not None:
         # 计数表是 标的×状态，按状态汇总须 axis=0（跨标的求和）
         _tot = _rc.sum(axis=0)
-        _detail = " ".join(f"{k}={int(_tot.get(k, 0))}" for k in _rc.columns)
-    else:
-        _detail = "无状态数据"
+        _pairs = [(str(k), int(_tot.get(k, 0))) for k in _rc.columns]
+        _seen = [(k, v) for k, v in _pairs if v > 0]
+        absent_states = [k for k, v in _pairs if v == 0]
+        rmin_present = min(v for _, v in _seen) if _seen else 0
+        _detail = " ".join(f"{k}={v}" for k, v in _pairs)
+    _absent_txt = (f"；从未出现：{'、'.join(absent_states)}"
+                   if absent_states else "；全部状态均出现过")
     out.append({
         "id": "M5", "name": "机制层 SVAR / FEVD 分解", "phase": "阶段三",
         "intent": "3变量1阶[r,Δshare,Δgex]，18参数；符号约束识别+区间宽度门槛，区分自然冲击与机制冲击",
-        "gate": "最稀有状态 ≥60 观测（不是总天数）",
+        "gate": "最稀有**已出现**状态 ≥60 观测（不是总天数）",
         "done": _file_exists(root, "common/mechanism_svar.py"),
         "now": f"mechanism_svar.py 存在={_file_exists(root, 'common/mechanism_svar.py')}；"
-               f"最稀有状态累计观测={rmin}（{_detail}）",
+               f"最稀有已出现状态={rmin_present}（{_detail}）{_absent_txt}；"
+               f"距 60 观测差 {max(0, 60 - rmin_present)}",
     })
     # M6 拆成两条：替代观测量已接入，真强平判据仍永久阻塞。
     # 不能合成一条报"已完成"——那会掩盖后者根本没数据源的事实。
@@ -385,7 +417,10 @@ def build_roadmap(root: Path) -> str:
     A(f"- 运行版本：`{_current_version(root) or '(未隔离)'}`")
     A(f"- 进度：**{len(done)}/{len(items)} 项已达成**\n")
 
-    A("### 已达成（代码事实确认）\n")
+    A("### 已达成（代码/数据事实确认）\n")
+    A("> 判定依据分两类：**代码事实**（函数存在、列已产出）与"
+      "**数据事实**（样本数达门槛）。二者都不等于「结论可信」，"
+      "可信与否另有门槛，见各条 gate。\n")
     if done:
         A("| ID | 项 | 阶段 | 当前状态 |")
         A("|---|---|---|---|")

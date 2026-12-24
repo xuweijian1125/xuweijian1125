@@ -85,6 +85,12 @@ def load_history_dates():
         return set()
 
 
+# 2026-12-24: 因果检验层已整体移除，系统以解读市场情绪为方向，
+# 不再有需要提前于消费方执行的证据脚本。常量保留为空集供既有引用兼容；
+# 执行序恢复为纯字典序。
+EVIDENCE_SCRIPTS = set()
+
+
 def discover_scripts(skip_prefixes):
     scripts = []
     for p in sorted(SCRIPT_DIR.glob("[0-9][0-9]*_*.py")):
@@ -144,6 +150,40 @@ def _warn_margin(data_date):
             print(f"[OK] 两融数据齐全（沪深 {data_date}）")
     except Exception as e:
         print(f"[提示] 两融数据检查未能执行（不影响主流程）: {type(e).__name__}: {e}")
+
+
+def _warn_rate(data_date):
+    """利率状态提醒（v1.3，只提醒不阻断，只读缓存不重新抓取）。
+
+    与两融提醒对称：启动时告知当日利率取没取到、验没验证、入模用真实还是估算。
+    抓取归「下载两融.bat / 09:30定时任务」管，这里只读 get_rate_state 缓存状态。
+    任何异常都吞掉：提醒功能本身绝不能把主流程搞崩。
+    """
+    try:
+        sys.path.insert(0, str(SCRIPT_DIR))
+        from common.risk_free import get_rate_state, rate_label, LABEL_REAL
+        s = get_rate_state(data_date, refresh=False)
+        lab = rate_label(s)
+        fc = s.get("fetch_class", "fail")
+        vc = s.get("verify_class", "fail")
+        _FC = {"ok": "成功", "not_published": "未披露(正常等待)", "fail": "真失败"}
+        _VC = {"ok": "成功", "not_published": "未披露(正常等待)",
+               "fail": "真失败", "mismatch": "校验未通过"}
+        if lab == LABEL_REAL:
+            print(f"[OK] 利率：真实验证利率 {s.get('rate_used_pct', 0.0):.4f}%（已入模）"
+                  f"｜抓取{_FC.get(fc, fc)} 验证{_VC.get(vc, vc)}")
+        else:
+            print(f"[提示] 利率：系统估算利率 {s.get('rate_used_pct', 0.0):.4f}%（未采信真实利率）"
+                  f"｜抓取{_FC.get(fc, fc)} 验证{_VC.get(vc, vc)}")
+            note = s.get("note", "")
+            if note:
+                print(f"       原因：{note}")
+            if fc == "not_published":
+                print("       属正常等待（中债当日傍晚/货币网当日11:00发布），次日自动补；不阻断。")
+            elif fc == "fail":
+                print("       已过发布时间仍取不到，属异常；GEX 按估算利率计算，可信度降低。")
+    except Exception as e:
+        print(f"[提示] 利率状态检查未能执行（不影响主流程）: {type(e).__name__}: {e}")
 
 
 def run_one_date(data_date, scripts, log_file):
@@ -240,6 +280,7 @@ def main():
     # 用户要求一键启动时必须被告知，不能悄悄跑过去。
     # 只提醒不阻断——两融是增量信息，缺了机制层自动 NaN。
     _warn_margin(data_date)
+    _warn_rate(data_date)
 
     skip = {s.strip() for s in args.skip.split(",") if s.strip()}
     scripts = discover_scripts(skip)
@@ -268,6 +309,36 @@ def main():
     print("\n" + "=" * 60)
     print(f"  将按顺序跑 {len(date_queue)} 个日期: {date_queue}")
     print("=" * 60)
+
+    # 原始数据完整性门禁（v1.3）：文件齐全性 + 通达信是否算完，任一不满足直接停止。
+    # 宁停勿算错：缺一个交易所的文件会算成"单边市场"，未算完则把缺失当0/空值
+    # 产出误导性指标（如 GEX 伪零）。
+    try:
+        sys.path.insert(0, str(SCRIPT_DIR))
+        from common.raw_integrity import (
+            check_raw_date, format_block_message, missing_optional,
+        )
+        blocked = False
+        for d in date_queue:
+            ok, problems = check_raw_date(RAW_DIR, d)
+            if not ok:
+                for line in format_block_message(d, problems):
+                    print(line)
+                blocked = True
+            else:
+                for line in missing_optional(RAW_DIR, d):
+                    print(f"[提示] {d}: {line}")
+        if blocked:
+            print("[停止] 等数据补齐/重新导出后再启动。未执行任何计算。")
+            pause_if_interactive()
+            return 1
+        print("[OK] 原始数据完整性检查通过（上海+深圳文件齐全，IV/Greeks 已算完）")
+    except Exception as e:
+        # 门禁自身异常不能静默放行，但也不把主流程搞崩：如实报告并停止。
+        print(f"[停止] 原始数据完整性检查未能执行（{type(e).__name__}: {e}），"
+              f"无法确认数据是否算完，本次不启动。")
+        pause_if_interactive()
+        return 1
 
     all_results = []
     overall_ok = True
@@ -309,6 +380,15 @@ def main():
             update_map.sync()
         except Exception as e:
             print(f"[提示] SYSTEM_MAP 更新失败（不影响主流程）: {e}")
+
+        # 开关自动治理：达到客观开启条件的开关自动开启，并出告知通报。
+        # 纯偏好与需人决策的数值不动；任何异常只提示不阻断。
+        try:
+            sys.path.insert(0, str(SCRIPT_DIR))
+            from common.switch_autopilot import run_autopilot
+            run_autopilot(date_queue[-1] if date_queue else None)
+        except Exception as e:
+            print(f"[提示] 开关自动治理未能执行（不影响日报）: {type(e).__name__}: {e}")
 
     if not overall_ok:
         pause_if_interactive()

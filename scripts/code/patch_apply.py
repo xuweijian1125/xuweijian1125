@@ -413,7 +413,11 @@ def apply_changes_file(
         changes = json.load(f)
 
     target = changes.get("target", "")
-    if target and target != source_path.name:
+    # 2026-12-01 最小修正（用户批准）：apply_staging 声明支持 common/xxx.py
+    # 这类子目录 target，但原校验用全路径与文件名比对，子目录模块永远
+    # 被拦。改为按文件名（basename）比对——安全语义不变：声明目标仍必须
+    # 与实际源文件同名，只是允许带目录前缀。
+    if target and Path(target.replace("\\", "/")).name != source_path.name:
         raise ValueError(
             f"changes.json 的 target=`{target}` 与源文件 `{source_path.name}` 不一致"
         )

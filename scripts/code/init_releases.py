@@ -125,7 +125,7 @@ def main() -> int:
         CURRENT_FILE.write_text(f"v{version}\n", encoding="utf-8")
         print(f"[OK] current.txt 写入 v{version}（首次）")
     else:
-        existing = CURRENT_FILE.read_text(encoding="utf-8").strip()
+        existing = CURRENT_FILE.read_text(encoding="utf-8-sig").strip()
         print(f"[保留] current.txt 已存在，内容为 {existing}，不覆盖")
 
     print(f"[OK] code/   {n_code} 个文件")

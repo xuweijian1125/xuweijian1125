@@ -230,15 +230,34 @@ def test_glossary_covers_mech_and_margin():
     """速查表必须收录机制五态与两融术语。
 
     实测踩过：正文加了标注但速查表没同步，读者看到⚠却查不到含义。
+
+    v0.2.4：术语由「资金面否决」改为「资金面与结构背离」——
+    此前多混杂回归判该因果 D 级（p=0.69，控制后消失），
+    故降级为纯事实并列，不再表述成「杠杆会压制价格」。
     """
     mod = _load("_t_rep_g", "06_report.py")
     src = Path(mod.__file__).read_text(encoding="utf-8")
     i = src.find("## 附录：术语速查")
     assert i > 0, "找不到术语速查表"
-    seg = src[i:i + 4000]
-    for term in ("牵制存疑", "资金面否决", "口径不全", "余额5日",
+    seg = src[i:i + 5000]
+    for term in ("牵制存疑", "资金面与结构背离", "口径不全", "余额5日",
                  "偿还/买入", "余额/估算市值", "两融(本标的)"):
         assert term in seg, f"速查表漏收录: {term}"
+
+
+def test_deleverage_causal_claim_is_downgraded():
+    """去杠杆的因果表述必须已降级，不得再断言「压制价格」。
+
+    依据：此前多混杂回归 β=-0.007, p=0.688，判 D（无证据）。
+    """
+    mod = _load("_t_rep_g", "06_report.py")
+    src = Path(mod.__file__).read_text(encoding="utf-8")
+    # 不得再出现把去杠杆说成压制价格的断言
+    for bad in ("杠杆资金在撤)", "（期权结构压波动但杠杆资金在撤）"):
+        assert bad not in src, f"仍存在未降级的因果断言: {bad}"
+    # 术语表须明示这是事实并列而非因果
+    assert "不是「杠杆会压制价格」的因果" in src
+    assert "D 级" in src or "D级" in src
 
 
 def test_glossary_distinguishes_deleverage_from_liquidation():
@@ -261,7 +280,7 @@ def test_glossary_two_thresholds_not_conflated():
     assert "两个阈值" in seg
 
 
-# ---------- 一句话资金分歧（v0.4.20） ----------
+# ---------- 一句话资金分歧注脚（v0.5.0 重构） ----------
 
 def _r515880():
     """515880 实测场景：反弹中份额增，但今日大跌+主力流出+两融去杠杆。"""
@@ -273,14 +292,15 @@ def _r515880():
 
 
 def test_capital_divergence_flagged():
-    """份额增但今日资金撤 → 一句话必须点出分歧，不能只说资金背书。"""
+    """显著份额增+今日资金撤 → 份额信号后附分歧注脚（新格式）。"""
     mod = _load("_t_div1", "06_report.py")
     st = {"margin_deleverage_5d": -0.052}
     txt = mod.interpret_row(_r515880(), False, st)
-    assert "资金面出现分歧" in txt
+    assert "份额顺势加仓" in txt
     assert "主力净流出" in txt
     assert "杠杆资金在撤" in txt
-    assert "趋势有资金背书" not in txt, "不得再无条件称资金背书"
+    assert "反弹中的申购正被考验" in txt, "ret5>0 应用反弹语境"
+    assert "趋势有资金背书" not in txt
 
 
 def test_no_divergence_when_capital_aligned():
@@ -289,28 +309,62 @@ def test_no_divergence_when_capital_aligned():
     r = dict(_r515880(), mainnet=1.2, chg=1.5)
     st = {"margin_deleverage_5d": 0.03}
     txt = mod.interpret_row(r, False, st)
-    assert "资金面出现分歧" not in txt
+    assert "主力净流出" not in txt
+    assert "正被考验" not in txt and "面临抛压" not in txt
 
 
 def test_divergence_without_margin_uses_mainnet():
     """无两融数据时仅凭主力净比判断，不编造两融信号。"""
     mod = _load("_t_div3", "06_report.py")
     txt = mod.interpret_row(_r515880(), False, None)
-    assert "资金面出现分歧" in txt
     assert "主力净流出" in txt
     assert "杠杆资金在撤" not in txt, "无两融数据不得编造"
 
 
 def test_divergence_only_when_share_increasing():
-    """份额在减时不适用此分歧提示（那是另一套语义）。"""
+    """份额在减时不适用此分歧提示（那是同向确认，不是分歧）。"""
     mod = _load("_t_div4", "06_report.py")
     r = dict(_r515880(), share_signal="顺势减仓", share_chg_5d=-0.04)
     txt = mod.interpret_row(r, False, {"margin_deleverage_5d": -0.05})
-    assert "资金面出现分歧" not in txt
+    assert "正被考验" not in txt and "面临抛压" not in txt
 
 
 def test_backward_compat_no_st():
     """不传 st 时旧调用仍正常，且份额增+主力流出也能提示。"""
     mod = _load("_t_div5", "06_report.py")
     txt = mod.interpret_row(_r515880(), False)
-    assert "资金面出现分歧" in txt
+    assert "主力净流出" in txt
+
+
+def test_divergence_respects_noise_threshold():
+    """份额变化不显著（<3%）时不得触发分歧——修复对噪声份额误报。
+
+    实测 bug：159915 份额+0.74%（04判无显著信号）旧版仍报"反弹正被考验"。
+    """
+    mod = _load("_t_div6", "06_report.py")
+    r = dict(_r515880(), share_signal="无显著信号", share_chg_5d=0.0074,
+             mainnet=-0.72, ret5=-7.93)
+    txt = mod.interpret_row(r, False, None)
+    assert "正被考验" not in txt and "面临抛压" not in txt
+    assert "主力净流出" not in txt, "噪声份额不应带出分歧注脚"
+
+
+def test_divergence_mainnet_threshold():
+    """主力净流出须≥0.3% 才触发，-0.25% 这类噪声不触发。"""
+    mod = _load("_t_div7", "06_report.py")
+    r = dict(_r515880(), mainnet=-0.25)
+    txt = mod.interpret_row(r, False, None)
+    assert "主力净流出" not in txt, "-0.25% 低于0.3%门槛不应触发"
+    r2 = dict(_r515880(), mainnet=-0.35)
+    txt2 = mod.interpret_row(r2, False, None)
+    assert "主力净流出" in txt2
+
+
+def test_divergence_context_by_ret5():
+    """按 ret5 分语境：下跌用"下跌中的承接面临抛压"，不得套"反弹"。"""
+    mod = _load("_t_div8", "06_report.py")
+    r = dict(_r515880(), share_signal="逆势申购", share_chg_5d=0.073,
+             ret5=-11.29, mainnet=-0.71)
+    txt = mod.interpret_row(r, False, None)
+    assert "下跌中的承接面临抛压" in txt
+    assert "反弹" not in txt, "下跌语境不得出现反弹字样"

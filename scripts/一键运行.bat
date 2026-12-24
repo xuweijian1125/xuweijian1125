@@ -21,13 +21,21 @@ if errorlevel 1 (
     exit /b 1
 )
 
+rem -- Data freshness (margin + risk-free rate) is handled by the
+rem -- "download margin" scheduled task (09:30) / 下载两融.bat, which now
+rem -- fetches AND cross-validates the rate in the same run.
+rem -- 一键运行 only consumes the cached data; it no longer fetches here.
+echo [NOTE] margin + rate are fetched by 下载两融.bat / scheduled task.
+echo.
+
+rem -- Full pipeline: 00..07 + 06b (B2B MD / PDF / PNG / article) --
 "%PY%" code\run_active.py --open-dir %*
 set EXITCODE=%ERRORLEVEL%
 echo.
 if %EXITCODE% neq 0 (
     echo [FAILED] exit code %EXITCODE%
 ) else (
-    echo [DONE]
+    echo [DONE] 5 outputs: latest full report + B2B MD/PDF/PNG + article
 )
 pause
 exit /b %EXITCODE%

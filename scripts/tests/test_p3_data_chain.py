@@ -234,318 +234,34 @@ def test_term_legacy_no_type_column(script_loader):
     assert abs(got - (0.30 - 0.45)) < 1e-12
 
 
-# ---------- E10 执行顺序：证据脚本先于消费方 ----------
+# ---------- 执行顺序：纯字典序（因果检验层已于 2026-12-24 整体移除） ----------
 
-def test_run_all_evidence_before_consumers(script_loader, tmp_path, monkeypatch):
-    """06v 必须先于 06r/06_report；其余脚本保持字典序。"""
+def test_run_all_discover_is_lexicographic(script_loader, tmp_path, monkeypatch):
+    """证据脚本提前逻辑已随因果层移除，执行序恢复纯字典序。"""
     mod = script_loader("run_all.py")
     names = ["00_validate.py", "02_compute_indicators.py", "03_spot_features.py",
              "04_percentile.py", "05_validate_leadlag.py", "05b_structure_validation.py",
              "06_report.py", "06b_b2b_report.py", "06r_interpret_report.py",
-             "06v_causal_check.py", "07_scorecard.py"]
+             "07_scorecard.py"]
     for n in names:
         (tmp_path / n).write_text("# stub\n", encoding="utf-8")
     monkeypatch.setattr(mod, "SCRIPT_DIR", tmp_path)
     got = [p.name for p in mod.discover_scripts(set())]
-    assert got.index("06v_causal_check.py") < got.index("06r_interpret_report.py")
-    assert got.index("06v_causal_check.py") < got.index("06_report.py")
-    assert got == ["06v_causal_check.py",
-                   "00_validate.py", "02_compute_indicators.py", "03_spot_features.py",
-                   "04_percentile.py", "05_validate_leadlag.py", "05b_structure_validation.py",
-                   "06_report.py", "06b_b2b_report.py", "06r_interpret_report.py",
-                   "07_scorecard.py"]
+    assert got == names, f"执行序须为纯字典序，实得 {got}"
+    assert got == sorted(got)
     # skip 仍生效
     got2 = [p.name for p in mod.discover_scripts({"06"})]
-    assert "06v_causal_check.py" not in got2
     assert "06_report.py" not in got2 and "06r_interpret_report.py" not in got2
 
 
 def test_run_all_and_backfill_order_aligned(script_loader):
-    """一键流程与全量补跑的相对顺序必须一致（06v 先于全部消费方）。"""
+    """一键流程与全量补跑的相对顺序必须一致（日报先于其消费方）。"""
     ra = script_loader("run_all.py")
     rb = script_loader("run_backfill.py")
+    assert ra.EVIDENCE_SCRIPTS == set(), "证据脚本集合应已清空（因果层移除）"
     order = rb.SCRIPT_ORDER
-    for consumer in ("06_report.py", "06b_b2b_report.py", "06r_interpret_report.py"):
-        assert order.index("06v_causal_check.py") < order.index(consumer)
-    assert "06v_causal_check.py" in ra.EVIDENCE_SCRIPTS
-
-
-# ---------- E10/E14：因果结果日期校验 + 文案数值数据化 ----------
-
-import json
-
-_REAL_ROOT = Path(__file__).resolve().parents[1]
-
-
-def _latest_causal():
-    """读最新 causal json，返回 (data_date, by_id)。
-
-    测试用它算期望值，与被测代码同源——数据变化时自动跟随，不再把某个
-    时点的数值写死（写死时点数值＝定时炸弹，见 124/136 号体检教训）。
-    """
-    cand = sorted((_REAL_ROOT / "data" / "validation").glob("causal_check_*.json"))
-    if not cand:
-        return None, {}
-    d = json.loads(cand[-1].read_text(encoding="utf-8"))
-    by = {r.get("id"): r for r in d.get("results", [])}
-    return str(d.get("data_date", "")).replace("-", ""), by
-
-
-def _pin_root(monkeypatch, mod, root):
-    """固定被测模块的项目根与运行日期属性，隔离环境与其他用例。"""
-    monkeypatch.delenv("OPTION_PROJECT_ROOT", raising=False)
-    monkeypatch.setattr(mod, "PROJECT_ROOT", root)
-    monkeypatch.setattr(mod.get_causal_payload, "_current_date", None,
-                        raising=False)
-
-
-def _write_causal(tmp_path, date_str, results=None):
-    d = tmp_path / "data" / "validation"
-    d.mkdir(parents=True, exist_ok=True)
-    p = d / f"causal_check_{date_str}.json"
-    p.write_text(json.dumps({"version": "t", "data_date": date_str,
-                             "n_days": 16, "n_codes": 22,
-                             "results": results if results is not None else []},
-                            ensure_ascii=False), encoding="utf-8")
-    return p
-
-
-def test_get_causal_payload_date_check(script_loader, tmp_path, monkeypatch):
-    """E10：最新结果与报告日期不符→(None, path)；相符→正常返回。"""
-    mod = script_loader("06r_interpret_report.py")
-    _pin_root(monkeypatch, mod, tmp_path)
-    p = _write_causal(tmp_path, "20261129")
-    payload, path = mod.get_causal_payload("20261130")
-    assert payload is None and path == p
-    payload, path = mod.get_causal_payload("20261129")
-    assert isinstance(payload, dict) and path == p
-    # run() 经函数属性传日期，同样生效（连字符写法兼容）
-    monkeypatch.setattr(mod.get_causal_payload, "_current_date", "2026-11-30")
-    payload, _ = mod.get_causal_payload()
-    assert payload is None
-    monkeypatch.setattr(mod.get_causal_payload, "_current_date", "20261129")
-    payload, _ = mod.get_causal_payload()
-    assert isinstance(payload, dict)
-
-
-def test_get_causal_payload_no_files(script_loader, tmp_path, monkeypatch):
-    mod = script_loader("06r_interpret_report.py")
-    _pin_root(monkeypatch, mod, tmp_path)
-    assert mod.get_causal_payload("20261130") == (None, None)
-
-
-def test_build_causal_section_stale_marked_not_ready(script_loader, tmp_path,
-                                                     monkeypatch):
-    """E10：隔日结果不得渲染旧结论表，须标「未就绪」。"""
-    mod = script_loader("06r_interpret_report.py")
-    _pin_root(monkeypatch, mod, tmp_path)
-    _write_causal(tmp_path, "20261129",
-                  results=[{"id": "C1", "claim": "测试", "verdict": "无法判定"}])
-    monkeypatch.setattr(mod.get_causal_payload, "_current_date", "20261130")
-    text = "\n".join(mod.build_causal_section())
-    assert "未就绪" in text and "causal_check_20261129.json" in text
-    assert "| C1 " not in text
-    # 当日结果→正常渲染表格
-    _write_causal(tmp_path, "20261130",
-                  results=[{"id": "C1", "claim": "测试", "verdict": "无法判定"}])
-    text = "\n".join(mod.build_causal_section())
-    assert "| C1 " in text and "未就绪" not in text
-
-
-def test_verdict_a_callwall_live_numbers(script_loader, monkeypatch):
-    """E14：破CallWall+正GEX 的样本需求/现有样本读 06v 当日 C1。
-
-    2026-12-24 改为同源对账：原断言写死 48.35/30/5 与「历史5次，可验证0次」，
-    那是 15 个交易日时的时点数值；数据补到 33 日后必然全变，属定时炸弹而非回归。
-    现由测试自己读最新 causal json 算期望串，锁的是「渲染必须反映当日数据」这一契约。
-    """
-    dd, by = _latest_causal()
-    if not by:
-        pytest.skip("无 causal_check 结果文件")
-    c1 = by.get("C1")
-    assert c1 is not None and c1.get("n_needed") is not None
-    mod = script_loader("06r_interpret_report.py")
-    _pin_root(monkeypatch, mod, _REAL_ROOT)
-    r = pd.Series({"near_wall_state": "破CallWall", "near_gex": 9e9,
-                   "dist_call_pct": -1.49})
-    verdict, ev = mod._verdict_a(r, {}, ([], []))
-    # 样本需求/现有样本须与 json 同源
-    assert f"{float(c1['n_needed']):.0f}" in verdict
-    assert (f"当前{int(c1.get('n1') or 0)}/{int(c1.get('n2') or 0)}" in verdict)
-    assert "尚未被证实" in verdict
-    # 证据计数须与 C4/C5 同源（见 _evidence_breakwall）
-    rs = [x for x in (by.get("C4"), by.get("C5")) if x]
-    n_hist = max(int(x.get("n1") or 0) for x in rs)
-    n_ver = sum(1 for x in rs if x.get("effect") is not None)
-    assert f"历史{n_hist}次，可验证{n_ver}次" in ev
-
-
-def test_verdict_a_putwall_live_effect(script_loader, monkeypatch):
-    """E14：破PutWall 效应值读当日 C3。
-
-    2026-12-24 改为同源对账：原写死 +0.23%/n=11（15 日时点值），33 日后必变。
-    方向措辞按 C3 effect 符号分支，测试随 json 同源计算。
-    """
-    dd, by = _latest_causal()
-    c3 = by.get("C3")
-    if not c3 or c3.get("effect") is None:
-        pytest.skip("C3 效应值未就绪，无同源基准可对账")
-    eff = float(c3["effect"])
-    n1 = int(c3.get("n1") or 0)
-    mod = script_loader("06r_interpret_report.py")
-    _pin_root(monkeypatch, mod, _REAL_ROOT)
-    r = pd.Series({"near_wall_state": "破PutWall", "near_gex": -1e9})
-    verdict, ev = mod._verdict_a(r, {}, ([], []))
-    # 措辞分支须与 effect 符号一致
-    if eff > 0:
-        assert "方向相反" in verdict and "高" in verdict
-    else:
-        assert "方向与教科书一致" in verdict and "低" in verdict
-    assert f"{abs(eff) * 100:.2f}%" in verdict
-    assert f"n={n1}" in ev
-
-
-def test_verdict_a_putwall_not_ready_fallback(script_loader, tmp_path,
-                                              monkeypatch):
-    """结果未就绪时不编数值，只写状态（保留「方向相反」历史措辞）。"""
-    mod = script_loader("06r_interpret_report.py")
-    _pin_root(monkeypatch, mod, tmp_path)
-    r = pd.Series({"near_wall_state": "破PutWall", "near_gex": -1e9})
-    verdict, ev = mod._verdict_a(r, {}, ([], []))
-    assert "未就绪" in verdict and "方向相反" in verdict
-    # 未就绪分支不得出现任何同源效应数值
-    _, by = _latest_causal()
-    c3 = by.get("C3")
-    if c3 and c3.get("effect") is not None:
-        assert f"{abs(float(c3['effect'])) * 100:.2f}%" not in verdict
-    assert "未就绪" in ev
-
-
-def test_evidence_breakwall_from_data(script_loader, monkeypatch):
-    """破墙证据计数与最新 C4/C5 同源（原写死「历史5次，可验证0次」）。"""
-    dd, by = _latest_causal()
-    rs = [x for x in (by.get("C4"), by.get("C5")) if x]
-    if not rs:
-        pytest.skip("C4/C5 结果未就绪")
-    mod = script_loader("06r_interpret_report.py")
-    _pin_root(monkeypatch, mod, _REAL_ROOT)
-    n_hist = max(int(x.get("n1") or 0) for x in rs)
-    n_ver = sum(1 for x in rs if x.get("effect") is not None)
-    assert mod._evidence_breakwall() == f"历史{n_hist}次，可验证{n_ver}次"
-
-
-def test_appendix_rows_from_data(script_loader, monkeypatch):
-    """E14：证据强度总表三行与当日 C3/C4/C5 同源，不写死历史数字。
-
-    2026-12-24 改：原写死 11/55、+0.23%、5/0（15 日时点值）；且
-    build_appendix 的 sample_max 形参原被写死为 15，现由测试传入同源天数。
-    """
-    dd, by = _latest_causal()
-    if not by:
-        pytest.skip("无 causal_check 结果文件")
-    mod = script_loader("06r_interpret_report.py")
-    _pin_root(monkeypatch, mod, _REAL_ROOT)
-
-    def _exp(r):
-        """复刻 build_appendix._row 的三列输出。"""
-        if not r:
-            return "—", "—", "**未验证**"
-        n1 = int(r.get("n1") or 0)
-        eff = r.get("effect")
-        if eff is None:
-            return str(n1), "0", "**未验证**（待数据）"
-        return str(n1), str(int(r.get("n") or 0)), None  # 状态列随 C3 特判
-
-    c3, c4, c5 = by.get("C3"), by.get("C4"), by.get("C5")
-    h4, v4, _ = _exp(c4)
-    h5, v5, _ = _exp(c5)
-    h3, v3, _ = _exp(c3)
-    text = "\n".join(mod.build_appendix(None, {}, 23, 23, 33))
-    assert f"| 破PutWall（下方失守） | {h3} | {v3} |" in text
-    assert f"| 破CallWall + 正GEX（不宜追高） | {h4} | {v4} |" in text
-    assert f"| 破CallWall + 负GEX（可顺势） | {h5} | {v5} |" in text
-    if c3 and c3.get("effect") is not None:
-        assert f"{float(c3['effect']) * 100:+.2f}%" in text
-        assert f"n={h3}" in text
-    else:
-        assert "**未验证**（待数据）" in text
-    # 表头样本天数须与传入的 sample_max 同源
-    assert "**33 个交易日**样本" in text
-
-
-def test_report_load_causal_stats_real(script_loader, monkeypatch):
-    """E14：06_report 术语表数字来源＝**最新**因果结果，错日期返回 None。
-
-    2026-12-24 改：原写死日期 "20261130" 与 48.35/30/5 等 15 日时点数值。
-    _load_causal_stats 取 glob 后最新文件并做日期校验，故须传 json 自身的
-    data_date 才能命中；断言值全部与 json 同源。
-    """
-    dd, by = _latest_causal()
-    if not dd or not by:
-        pytest.skip("无 causal_check 结果文件")
-    c1, c3, c4, c10 = by.get("C1"), by.get("C3"), by.get("C4"), by.get("C10")
-    if not (c1 and c3 and c4 and c10):
-        pytest.skip("C1/C3/C4/C10 未齐，_load_causal_stats 按设计返回 None")
-    mod = script_loader("06_report.py")
-    monkeypatch.delenv("OPTION_PROJECT_ROOT", raising=False)
-    monkeypatch.setattr(mod, "PROJECT_ROOT", _REAL_ROOT)
-    cs = mod._load_causal_stats(dd)
-    assert cs is not None
-    assert abs(cs["c1_need"] - float(c1["n_needed"])) < 1e-9
-    assert cs["c1_n1"] == int(c1.get("n1") or 0)
-    assert cs["c1_n2"] == int(c1.get("n2") or 0)
-    assert abs(cs["c3_effect"] - float(c3["effect"])) < 1e-12
-    assert cs["c3_n1"] == int(c3.get("n1") or 0)
-    assert cs["c4_n1"] == int(c4.get("n1") or 0)
-    assert abs(cs["c10_r"] - float(c10["effect"])) < 1e-12
-    assert cs["c10_n"] == int(c10.get("n") or 0)
-    # note 里的两个分组均值须被正则解析出来（同源）
-    if c1.get("note"):
-        mm = __import__("re").search(
-            r"([+-]?\d+\.\d+)\s*vs\s*([+-]?\d+\.\d+)", str(c1["note"]))
-        if mm:
-            assert cs["c1_means"] == (float(mm.group(1)), float(mm.group(2)))
-    # 日期不符必须返回 None（不拿旧日期数字冒充当日）
-    assert mod._load_causal_stats("20990101") is None
-
-
-def test_report_glossary_lines_dynamic(script_loader, monkeypatch):
-    """术语速查表 6 行与最新因果结果同源；未就绪时退回不带数值的保守文案。"""
-    dd, by = _latest_causal()
-    c1, c3, c4, c10 = by.get("C1"), by.get("C3"), by.get("C4"), by.get("C10")
-    if not (dd and c1 and c3 and c4 and c10):
-        pytest.skip("C1/C3/C4/C10 未齐，无同源基准可对账")
-    mod = script_loader("06_report.py")
-    monkeypatch.delenv("OPTION_PROJECT_ROOT", raising=False)
-    monkeypatch.setattr(mod, "PROJECT_ROOT", _REAL_ROOT)
-    cs = mod._load_causal_stats(dd)
-    assert cs is not None
-    lines = mod._causal_glossary_lines(cs)
-    assert len(lines) == 6
-    text = "\n".join(lines)
-    # 样本需求/现有样本：与 C1 同源
-    assert f"需每组{float(c1['n_needed']):.0f}样本" in text
-    assert f"现有{cs['c1_n2']}" in text
-    assert f"仅{cs['c1_n2']}个" in text
-    # 两个分组均值（若 note 可解析）
-    if cs["c1_means"]:
-        m_pos, m_neg = cs["c1_means"]
-        assert f"{m_pos:.4f} vs 负GEX {m_neg:.4f}" in text
-    # 破PutWall 效应值与 n：与 C3 同源
-    eff3 = float(c3["effect"])
-    if eff3 > 0:
-        assert f"高{eff3 * 100:.2f}%" in text
-    else:
-        assert f"低{abs(eff3) * 100:.2f}%" in text
-    assert f"n={cs['c3_n1']}" in text
-    # 破CallWall 样本数：与 C4 同源
-    assert f"仅{cs['c4_n1']}例" in text
-    # 动量衰减相关系数：与 C10 同源
-    assert f"r={float(c10['effect']):.2f}（n={cs['c10_n']}）" in text
-    # 未就绪 fallback：六行、不带任何同源数值、保留状态词
-    fb = mod._causal_glossary_lines(None)
-    assert len(fb) == 6
-    fb_text = "\n".join(fb)
-    assert "未验证" in fb_text and "未就绪" in fb_text
-    assert f"{eff3 * 100:.2f}%" not in fb_text
-    assert f"r={float(c10['effect']):.2f}" not in fb_text
+    # 06r 经 06_report._load_structure_map 取结构映射，故 06 须先于 06r
+    assert order.index("06_report.py") < order.index("06r_interpret_report.py")
+    # 补跑清单与一键发现的相对次序一致（06 家族三者）
+    fam = [x for x in order if x.startswith("06")]
+    assert fam == ["06_report.py", "06b_b2b_report.py", "06r_interpret_report.py"]

@@ -171,14 +171,17 @@ def main() -> int:
     if changes and has_full_file:
         print("[错误] 增量模式和完整文件模式同时存在，不允许混用")
         print(f"  - 增量：{CHANGES_FILE}")
-        print(f"  - 完整文件：{STAGING_DIR / 'code'}/*.py")
-        print("  请清空其中一个再跑")
+        print("  - 完整文件：staging/ 目录已废弃（v1.2）")
+        print("  请删除 staging 目录，只用增量模式")
         return 1
 
     if not changes and not has_full_file:
         print("[错误] 没有可应用的改动")
-        print(f"  - 增量：把 AI 给的 changes.json 保存到 {CHANGES_FILE}")
-        print(f"  - 完整文件：把文件保存到 {STAGING_DIR / 'code'}/")
+        print(f"  - 把操作声明保存到 {CHANGES_FILE}（增量模式）")
+        print("  - 支持：replace_function / insert_function_after /")
+        print("    insert_function_before / delete_function / update_constant /")
+        print("    add_import / replace_module_info")
+        print("  - 完整文件模式已废弃（v1.2），不再往 staging 放文件")
         return 1
 
     new_version = _next_version(current)

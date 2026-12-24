@@ -9,6 +9,9 @@ scripts/verify_tmp/
 scripts/reports/
 scripts/最新日报.md
 
+# 每日人工投递的源数据（A股元数据，体积大，不进版本库）
+scripts/元数据/
+
 # Python 缓存
 __pycache__/
 *.py[cod]

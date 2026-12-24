@@ -31,11 +31,11 @@ def test_weather_fund_line_renders_flat(script_loader, signal, chg, kw):
 
 
 @pytest.mark.parametrize("signal,chg,kw", [
-    ("横盘吸筹", 0.0932, "横盘吸筹，方向待确认"),
-    ("横盘派发", -0.0932, "横盘派发，注意撤离"),
+    ("横盘吸筹", 0.0932, "份额横盘吸筹"),
+    ("横盘派发", -0.0932, "份额横盘派发"),
 ])
 def test_interpret_row_renders_flat(script_loader, signal, chg, kw):
-    """一句话结论必须含横盘类的组合含义。"""
+    """一句话结论必须含横盘类信号（v0.6.0 与信号清单同源格式）。"""
     mod = script_loader("06_report.py")
     txt = mod.interpret_row({
         "share_signal": signal, "share_chg_5d": chg,
@@ -43,10 +43,15 @@ def test_interpret_row_renders_flat(script_loader, signal, chg, kw):
         "proxy_n": 0,
     }, False)
     assert kw in txt, f"{signal} 一句话缺文案，实际: {txt}"
+    assert "+9.3%" in txt or "-9.3%" in txt, "应附份额变化依据"
 
 
 def test_b_section_shows_flat_signal(script_loader):
-    """B区整段渲染：159516 的资金行与资金解读都应显示横盘吸筹。"""
+    """B区整段渲染：资金行显示横盘吸筹+幅度；一句话给结论。
+
+    v0.5.0：资金解读层（"价平但份额在增"）已删除，不再断言；
+    份额信号与幅度保留在资金行，横盘结论保留在一句话。
+    """
     mod = script_loader("06_report.py")
     r = pd.Series({
         "code": "159516", "name": "半导体设备ETF国泰", "has_option": 0,
@@ -61,8 +66,8 @@ def test_b_section_shows_flat_signal(script_loader):
     mod.build_b_section(pd.DataFrame([r]), lines, None)
     txt = "\n".join(lines)
     assert "横盘吸筹" in txt
-    assert "价平但份额在增" in txt
     assert "+9.3%" in txt
+    assert "资金解读" not in txt, "天气复述层应已删除"
 
 
 def test_trend_following_still_rendered(script_loader):

@@ -30,14 +30,14 @@ from typing import Dict, List, Optional
 import numpy as np
 import pandas as pd
 
-SCRIPT_VERSION = "0.1.4"
+SCRIPT_VERSION = "0.1.16"
 
 HORIZON = 5
 VOL_LOOKBACK = 20
 # ============ MODULE_INFO（update_map.py 读取，勿删）============
 MODULE_INFO = {
     "name": "07_scorecard.py",
-    "version": "0.1.4",
+    "version": SCRIPT_VERSION,
     "inputs": ["data/features/features_history.parquet"],
     "outputs": [
         "data/scorecard/scorecard_{date}.xlsx",
@@ -45,10 +45,27 @@ MODULE_INFO = {
     ],
     "key_functions": [
         "prepare", "score_direction", "score_wall",
-        "score_gex", "score_momentum", "score_share", "summarize",
+        "score_gex", "score_momentum", "score_share", "score_margin",
+        "score_box_amp", "score_box_life", "summarize",
     ],
     "known_pitfalls": [
+        "v0.1.16(P5/N2+E7+E8): prepare 自算 momentum_decay（ret5−ret20/4，与 04 "
+        "compute_derived 同公式）——04 只把该列写进 features_pct，features_history "
+        "无此列，score_momentum 原恒空跑；新增 score_box_amp/score_box_life 两维"
+        "（幅度 hit=|实际振幅−band|/band≤0.3；时长无预测时 T+5 仍箱体、有预测时"
+        "|实际剩余−预测|≤max(3,0.3×预测)），缺 box 列返回空表自动跳过；"
+        "E8：cumulative 改复用 _dims（原硬编码五维漏 margin），detail 补 "
+        "detail_margin/detail_box_amp/detail_box_life 三个 sheet",
+        "v0.1.15(E9): score_gex/score_margin 的基线 vol20 原用 rolling.std() "
+        "默认 ddof=1，与待判量 fwd_vol 的 np.nanstd(ddof=0) 自由度不一致，"
+        "基线被放大 √(20/19)≈2.6%，令「低于基线」偏易命中、「高于基线」偏难命中；"
+        "现统一 std(ddof=0)，两维命中率数值会轻微变化",
         "需要至少6天数据(T+1到T+5验证)，不足只输出status占位",
+        "样本不足时「占位」与「出数」的区分（AI/新人常问）："
+        "各 score_* 只累计 fwd_ret 可算且标签有效的行——样本不足时返回空表或极少行，"
+        "汇总命中率随之空/不可用，**不填默认值、不伪造 0%**；"
+        "同时以 n<20 标「不可信」、n<MIN_EVENTS_PER_LABEL 标 insufficient，"
+        "即「有数字但明示不可下结论」，而非用占位数字冒充结果",
         "命中率高≠能赚钱，只看方向不看赔率",
         "样本<20时命中率不可信",
         "HORIZON=5固定，VOL_LOOKBACK=20",
@@ -156,10 +173,39 @@ def prepare(df: pd.DataFrame) -> pd.DataFrame:
         df["share_chg_5d"] = np.nan
         df["share_signal"] = "无份额数据"
 
+    # v0.1.16(E7)：momentum_decay 自算——04 compute_derived 已算该列但只写
+    # features_pct 文件，features_history 无此列，score_momentum 恒取空导致
+    # 动量维长期空跑。与 04 同公式（ret5 − ret20/4，百分比口径），
+    # 仿 share_chg_5d 先例从 history 原始列自算；缺 ret5/ret20 时为 NaN，
+    # score_momentum 自动跳过，不伪造 0。
+    if "momentum_decay" not in df.columns:
+        df["momentum_decay"] = _num(df, "ret5") - _num(df, "ret20") / 4.0
+
     return df
 
 
 def score_direction(df: pd.DataFrame) -> pd.DataFrame:
+    """方向维度命中率：统计「direction_tag → 后续涨跌」一致性（白名单五标签，排除"数据不足"）。
+
+    **"五标签"的来历**（03_vote 有效票计分 → 分级阈值，一一对应，无空转无漏收）：
+    | 分数 s（有效票之和） | 03 产出 direction_tag |
+    |---|---|
+    | s >= 4        | 偏强     |
+    | 2 <= s <= 3   | 偏强(弱) |
+    | -1 <= s <= 1  | 中性     |
+    | -3 <= s <= -2 | 偏弱(弱) |
+    | s <= -4       | 偏弱     |
+    | 有效票=0      | 数据不足（本函数排除，不产方向） |
+    即 03 共产 6 种标签：上述 5 种明确方向 + "数据不足"。白名单严格等于
+    前 5 种，故不存在"白名单里有 03 不产的标签"（空转）或"03 产了却被
+    静默丢弃的明确方向"（漏收）。
+
+    v0.1.10（真实性原则 2026-11-29）口径补充：
+    - direction_tag="数据不足"（03 全指标缺失时产出）**刻意排除**，
+      不进分母——"不知道方向"不能被算成一种方向标签去稀释命中率；
+    - 部分缺失（有效票 1~4）时，03 已按有效票计分定标签，本函数直接沿用
+      该标签，不重算阈值，故与 06 展示的 N/5 口径一致（不存在 5 票门槛）。
+    """
     rows = []
     for _, r in df.iterrows():
         tag = r.get("direction_tag", "")
@@ -239,7 +285,10 @@ def score_gex(df: pd.DataFrame) -> pd.DataFrame:
 
         # 过去20日已实现波动（日收益率口径）
         ret = np.r_[np.nan, close[1:] / close[:-1] - 1]
-        vol20 = pd.Series(ret).rolling(VOL_LOOKBACK, min_periods=10).std().values
+        # ddof=0：基线 vol20 与待判量 fwd_vol（np.nanstd，ddof=0）同自由度。
+        # 旧实现 rolling.std() 默认 ddof=1，基线被系统性放大约 2.6%
+        # （√(20/19)），使「波动低于基线」偏易命中、「高于基线」偏难命中。
+        vol20 = pd.Series(ret).rolling(VOL_LOOKBACK, min_periods=10).std(ddof=0).values
 
         for i in range(VOL_LOOKBACK, len(g) - HORIZON):
             if pd.isna(gex[i]) or gex[i] == 0 or pd.isna(vol20[i]):
@@ -299,6 +348,141 @@ def score_momentum(df: pd.DataFrame) -> pd.DataFrame:
                 "expected": expected, "hit": hit,
             })
     return pd.DataFrame(rows)
+
+def score_margin(df: pd.DataFrame) -> pd.DataFrame:
+    """资金面维度：检验「快速去杠杆 → 后续波动放大」这一判断本身。
+
+    动机（2026-11-23）：05b 的「资金面否决」（去杠杆压力≥0.60，即余额5日
+    跌幅≥9%）会改判机制结论，但此前**从未被命中率考核**——属于免检权力。
+    本维度把该判断纳入与其他五维同样的 T+1..T+H 前瞻检验。
+
+    非破坏保证：
+    - 缺 margin_deleverage_5d 列时返回空表，run() 自动跳过，不影响现有五维；
+    - 波动口径与 score_gex / prepare() 完全一致（T+1..T+H 日收益率 std，ddof=0）；
+    - 只做客观检验，不产生任何交易建议。
+    """
+    if "margin_deleverage_5d" not in df.columns:
+        return pd.DataFrame()
+    # 阈值与 05b 资金面否决同口径：余额5日跌幅≥9%（对应压力≥0.60）
+    try:
+        from common.config import load_settings
+        veto = float((load_settings().get("mechanism", {}) or {}).get("deleverage_veto", 0.6))
+    except Exception:
+        veto = 0.6
+    thr = -veto * 0.15   # 0.60 → -9%，与 05b 的映射保持一致
+
+    rows = []
+    for code, g in df.groupby("code"):
+        g = g.sort_values("date").reset_index(drop=True)
+        d5 = _num(g, "margin_deleverage_5d").values.astype(float)
+        close = _num(g, "close").values.astype(float)
+        dates = g["date"].values
+        ret = np.r_[np.nan, close[1:] / close[:-1] - 1]
+        # ddof=0：与 score_gex / prepare() 的 nanstd 同自由度（见 score_gex 注释）
+        vol20 = pd.Series(ret).rolling(VOL_LOOKBACK, min_periods=10).std(ddof=0).values
+        for i in range(VOL_LOOKBACK, len(g) - HORIZON):
+            if pd.isna(d5[i]) or pd.isna(vol20[i]):
+                continue
+            wc = close[i:i + HORIZON + 1]
+            if np.any(np.isnan(wc)) or np.any(wc[:-1] <= 0):
+                continue
+            wr = wc[1:] / wc[:-1] - 1
+            fwd_vol = float(np.nanstd(wr))
+            if d5[i] <= thr:
+                expected = "vol_above_baseline"   # 快速去杠杆→波动放大
+                hit = fwd_vol > vol20[i]
+            elif d5[i] > 0:
+                expected = "vol_below_baseline"   # 加杠杆→波动收敛
+                hit = fwd_vol < vol20[i]
+            else:
+                continue
+            rows.append({
+                "code": code, "date": dates[i],
+                "margin_deleverage_5d": d5[i], "vol20": vol20[i],
+                "fwd_vol": fwd_vol, "expected": expected, "hit": hit,
+            })
+    return pd.DataFrame(rows)
+
+
+def score_box_amp(df: pd.DataFrame) -> pd.DataFrame:
+    """箱体幅度预测打分（P5/N2）：T 日判「箱体」时以当前带宽 box_band_pct
+    预测 T+1..T+H 振幅，hit = |实际振幅 − band| / band ≤ 0.3。
+
+    实际振幅 = (max(window_close) − min(window_close)) / close_T × 100，
+    window 为 T+1..T+H（不含 T 日自身，与 fwd_ret 窗口一致）。
+    缺 box 列（历史未积累）返回空表，run() 自动跳过，不影响既有维度。
+    """
+    if "box_state" not in df.columns or "box_band_pct" not in df.columns:
+        return pd.DataFrame()
+    rows = []
+    for code, g in df.groupby("code"):
+        g = g.sort_values("date").reset_index(drop=True)
+        closes = _num(g, "close").values.astype(float)
+        states = g["box_state"].astype(str).values
+        bands = _num(g, "box_band_pct").values.astype(float)
+        dates = g["date"].values
+        for i in range(len(g) - HORIZON):
+            if states[i] != "箱体" or pd.isna(bands[i]) or bands[i] <= 0:
+                continue
+            wc = closes[i + 1:i + HORIZON + 1]
+            if np.any(np.isnan(wc)) or np.isnan(closes[i]) or closes[i] <= 0:
+                continue
+            actual_amp = (wc.max() - wc.min()) / closes[i] * 100.0
+            hit = bool(abs(actual_amp - bands[i]) / bands[i] <= 0.3)
+            rows.append({
+                "code": code, "date": dates[i],
+                "box_band_pct": bands[i], "actual_amp": actual_amp,
+                "expected": "amp_within_30pct_of_band", "hit": hit,
+            })
+    return pd.DataFrame(rows)
+
+
+def score_box_life(df: pd.DataFrame) -> pd.DataFrame:
+    """箱体时长预测打分（P5/N2）：T 日判「箱体」时检验箱体还能延续多久。
+
+    - 无寿命预测（box_life_pred 缺失/NaN，历史完结箱体不足 3 段）：
+      hit = T+H 日仍为箱体（弱预测「至少再延续 H 天」）；
+    - 有寿命预测：hit = |实际剩余 − 预测| ≤ max(3, 0.3×预测)，
+      实际剩余 = 从 T+1 起连续「箱体」天数（遇非箱体/样本不足即止；
+      序列末尾仍箱体按右删失计到末尾）。
+    缺 box 列返回空表，run() 自动跳过。
+    """
+    if "box_state" not in df.columns:
+        return pd.DataFrame()
+    rows = []
+    for code, g in df.groupby("code"):
+        g = g.sort_values("date").reset_index(drop=True)
+        states = g["box_state"].astype(str).values
+        life = (_num(g, "box_life_pred").values.astype(float)
+                if "box_life_pred" in g.columns
+                else np.full(len(g), np.nan))
+        dates = g["date"].values
+        n = len(g)
+        for i in range(n - HORIZON):
+            if states[i] != "箱体":
+                continue
+            remain = 0
+            for j in range(i + 1, n):
+                if states[j] == "箱体":
+                    remain += 1
+                else:
+                    break
+            if pd.isna(life[i]):
+                expected = "still_box_at_T5"
+                hit = bool(states[i + HORIZON] == "箱体")
+                detail = f"remain={remain}, life_pred=NaN"
+            else:
+                tol = max(3.0, 0.3 * life[i])
+                expected = "life_within_tol"
+                hit = bool(abs(remain - life[i]) <= tol)
+                detail = f"remain={remain}, life_pred={life[i]:.1f}, tol={tol:.1f}"
+            rows.append({
+                "code": code, "date": dates[i],
+                "box_life_pred": life[i], "remain_days": remain,
+                "expected": expected, "hit": hit, "detail": detail,
+            })
+    return pd.DataFrame(rows)
+
 
 SHARE_SCORE_SIGNALS = ('逆势申购', '获利赎回', '横盘吸筹', '横盘派发',
                        '顺势加仓', '顺势减仓')
@@ -383,25 +567,41 @@ def run(features_dir: str, output_dir: str, data_date: str) -> int:
 
     df = prepare(df)
 
-    print("\n[1/5] 评分 direction_tag ...")
+    print("\n[1/8] 评分 direction_tag ...")
     d_dir = score_direction(df)
     print(f"  完成，{len(d_dir)} 条")
 
-    print("[2/5] 评分 wall_state ...")
+    print("[2/8] 评分 wall_state ...")
     d_wall = score_wall(df)
     print(f"  完成，{len(d_wall)} 条")
 
-    print("[3/5] 评分 gex_std 符号 ...")
+    print("[3/8] 评分 gex_std 符号 ...")
     d_gex = score_gex(df)
     print(f"  完成，{len(d_gex)} 条")
 
-    print("[4/5] 评分 momentum_decay ...")
+    print("[4/8] 评分 momentum_decay ...")
     d_mom = score_momentum(df)
     print(f"  完成，{len(d_mom)} 条")
 
-    print("[5/5] 评分 share_divergence ...")
+    print("[5/8] 评分 share_divergence ...")
     d_share = score_share(df)
     print(f"  完成，{len(d_share)} 条")
+
+    # v0.1.5: 第六维——资金面（两融去杠杆），让「资金面否决」本身受考核。
+    # 缺 margin 列时返回空表，不影响前五维与既有输出结构。
+    print("[6/8] 评分 margin_deleverage ...")
+    d_margin = score_margin(df)
+    print(f"  完成，{len(d_margin)} 条" + ("（两融列尚未积累，样本够后自动出数）" if d_margin.empty else ""))
+
+    # v0.1.16(P5/N2): 第七/八维——现货箱体幅度与时长预测打分。
+    # 缺 box 列（03 尚未积累或历史不足 20 天）返回空表自动跳过。
+    print("[7/8] 评分 box_amplitude ...")
+    d_box_amp = score_box_amp(df)
+    print(f"  完成，{len(d_box_amp)} 条" + ("（箱体列尚未积累，样本够后自动出数）" if d_box_amp.empty else ""))
+
+    print("[8/8] 评分 box_life ...")
+    d_box_life = score_box_life(df)
+    print(f"  完成，{len(d_box_life)} 条" + ("（箱体列尚未积累，样本够后自动出数）" if d_box_life.empty else ""))
 
     summary_rows = [
         summarize(d_dir, "direction_tag"),
@@ -410,12 +610,25 @@ def run(features_dir: str, output_dir: str, data_date: str) -> int:
         summarize(d_mom, "momentum_decay"),
         summarize(d_share, "share_divergence"),
     ]
+    if not d_margin.empty:
+        summary_rows.append(summarize(d_margin, "margin_deleverage"))
+    if not d_box_amp.empty:
+        summary_rows.append(summarize(d_box_amp, "box_amplitude"))
+    if not d_box_life.empty:
+        summary_rows.append(summarize(d_box_life, "box_life"))
     summary = pd.DataFrame(summary_rows)
 
     by_code = []
-    for dim_name, d in [("direction_tag", d_dir), ("wall_state", d_wall),
-                         ("gex_std_sign", d_gex), ("momentum_decay", d_mom),
-                         ("share_divergence", d_share)]:
+    _dims = [("direction_tag", d_dir), ("wall_state", d_wall),
+             ("gex_std_sign", d_gex), ("momentum_decay", d_mom),
+             ("share_divergence", d_share)]
+    if not d_margin.empty:
+        _dims.append(("margin_deleverage", d_margin))
+    if not d_box_amp.empty:
+        _dims.append(("box_amplitude", d_box_amp))
+    if not d_box_life.empty:
+        _dims.append(("box_life", d_box_life))
+    for dim_name, d in _dims:
         if d.empty:
             continue
         g = d[d["hit"].notna()].groupby("code").agg(
@@ -428,10 +641,10 @@ def run(features_dir: str, output_dir: str, data_date: str) -> int:
     by_code_df = pd.concat(by_code, ignore_index=True) if by_code else pd.DataFrame()
 
     # 累计：按日期
+    # v0.1.16(E8): 原硬编码五维漏 margin（summary/by_code 有条件维而累计没有，
+    # 三表口径不一致）；现直接复用 _dims，条件维自动跟随，新增维度不再漏。
     cumulative_rows = []
-    for dim_name, d in [("direction_tag", d_dir), ("wall_state", d_wall),
-                         ("gex_std_sign", d_gex), ("momentum_decay", d_mom),
-                         ("share_divergence", d_share)]:
+    for dim_name, d in _dims:
         if d.empty:
             continue
         v = d[d["hit"].notna()].copy()
@@ -467,6 +680,14 @@ def run(features_dir: str, output_dir: str, data_date: str) -> int:
             d_mom.to_excel(writer, sheet_name="detail_momentum", index=False)
         if not d_share.empty:
             d_share.to_excel(writer, sheet_name="detail_share", index=False)
+        # v0.1.16(E8): 补 detail_margin——原 summary/by_code 有 margin 而明细
+        # sheet 没有，逐条核查无从下手；v0.1.16(P5/N2): 箱体两维明细。
+        if not d_margin.empty:
+            d_margin.to_excel(writer, sheet_name="detail_margin", index=False)
+        if not d_box_amp.empty:
+            d_box_amp.to_excel(writer, sheet_name="detail_box_amp", index=False)
+        if not d_box_life.empty:
+            d_box_life.to_excel(writer, sheet_name="detail_box_life", index=False)
 
     print(f"\n[OK] 评分表 -> {out_file}")
 
@@ -483,6 +704,57 @@ def run(features_dir: str, output_dir: str, data_date: str) -> int:
     md.append("## 总览\n")
     md.append(summary.to_markdown(index=False))
     md.append("")
+
+    # v0.1.6: 利率真实性——按「用了多少真实验证利率 / 多少系统估算利率」
+    # 给本期结果一个可信度度量。向前不向后：历史不重跑，只标注与统计。
+    try:
+        from common.risk_free import (authenticity_summary, LABEL_CN,
+                                      rate_label, get_rate_state, LABEL_REAL)
+        _dates = sorted(df["date"].astype(str).unique().tolist())
+        if "rf_label" in df.columns:
+            # 优先按「计算实际用的利率」统计（02 v0.3.5 逐日落 rf_label）
+            _lab = df.groupby("date")["rf_label"].first()
+            _n_real = int((_lab == LABEL_REAL).sum())
+            _n = len(_lab)
+            _sum = {"n_days": _n, "n_real": _n_real, "n_estimated": _n - _n_real,
+                    "authenticity_pct": round(100.0 * _n_real / _n, 2) if _n else None,
+                    "detail": [{"date": str(d), "label": str(l),
+                                "rate_pct": None, "status": str(l)}
+                               for d, l in _lab.items()]}
+        else:
+            _sum = authenticity_summary(_dates)
+        md.append("## 利率真实性（结果可信度度量）\n")
+        if _sum["n_days"]:
+            md.append(f"- **真实性 {_sum['authenticity_pct']}%**："
+                      f"{_sum['n_real']}/{_sum['n_days']} 个交易日采用**真实验证利率**，"
+                      f"{_sum['n_estimated']}/{_sum['n_days']} 采用**系统估算利率**。")
+            md.append("- 口径：只有「取到中债真实值 **且** 通过中国货币网交叉验证」"
+                      "才计为真实验证利率；未取到或未通过验证一律归入系统估算利率。")
+            md.append("- **向前不向后**：历史结果不重跑、不追溯改写；"
+                      "本指标只度量参与本期统计的交易日中，有多少建立在真实利率之上。")
+            md.append("- 解读：真实性越高，命中率结论越可信；"
+                      "真实性低时命中率仅供参考，不宜据此下结论。")
+            md.append("")
+            md.append("| 日期 | 利率标签 | 记录利率(%) |")
+            md.append("|---|---|---|")
+            for x in _sum["detail"][-15:]:
+                _rp = x.get("rate_pct")
+                md.append(f"| {x['date']} | {LABEL_CN.get(x['label'], x['label'])} | "
+                          f"{_rp:.4f} |" if _rp is not None else
+                          f"| {x['date']} | {LABEL_CN.get(x['label'], x['label'])} | — |")
+            md.append("")
+        # v0.1.8: 稀有事件原则（用户真实性原则 2026-11-23）
+        md.append("## 稀有事件与打分有效性原则\n")
+        md.append("- 资金面否决等信号在自然环境中本就是**小概率事件**"
+                  "（实测绝对锚 -9% 触发率约 10%）。稀疏是环境的真实面貌，"
+                  "**不是缺陷**；系统如实记录，不为凑样本/凑指标而调阈值或换口径。")
+        md.append("- 触发条件决定信号频率，频率决定打分样本量，进而决定准确性与有效期。"
+                  "故**阈值与口径原子绑定**，任何调整须连同触发频率一起评估，禁止只改一半。")
+        md.append("- 样本不足时（如否决信号 n<20）命中率**不下结论**，只列样本量；"
+                  "宁可承认『还不知道』，也不输出虚假置信。")
+        md.append("")
+    except Exception as e:
+        md.append(f"## 利率真实性\n\n- 未能统计（{type(e).__name__}），不影响命中率结果。\n")
     if not by_code_df.empty:
         md.append("## 分标的命中率\n")
         pivot = by_code_df.pivot_table(

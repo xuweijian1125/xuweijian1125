@@ -23,8 +23,10 @@ import random
 import sys
 import time
 import urllib.request
+import urllib.error
 from datetime import datetime, timedelta
 from pathlib import Path
+from typing import Optional
 
 # 显式把本脚本所在目录加入搜索路径：common 包与脚本同级，不应依赖调用方 cwd
 _HERE = str(Path(__file__).resolve().parent)
@@ -69,13 +71,20 @@ def _recent_trading_days(end: datetime, n: int) -> list[datetime]:
 
 
 def _download(url: str, referer: str, dst: Path, min_bytes: int) -> tuple[str, str]:
-    """返回 (状态, 说明)。状态: ok / empty / skip / fail"""
+    """返回 (状态, 说明)。状态: ok / empty / skip / http404 / fail
+
+    http404 单独返回，由 fetch_one 按披露窗口判定是"未披露"还是"真失败"。
+    """
     if dst.exists() and dst.stat().st_size >= min_bytes:
         return "skip", f"已存在 {dst.stat().st_size}B"
     try:
         req = urllib.request.Request(url, headers={**UA, "Referer": referer})
         with urllib.request.urlopen(req, timeout=90) as r:
             data = r.read()
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return "http404", "HTTP 404（文件不存在）"
+        return "fail", f"{type(e).__name__}: {e}"
     except Exception as e:
         return "fail", f"{type(e).__name__}: {e}"
 
@@ -92,13 +101,36 @@ def _download(url: str, referer: str, dst: Path, min_bytes: int) -> tuple[str, s
     return "ok", f"{len(data)}B"
 
 
-def fetch_one(d: datetime) -> dict:
+def _published_expected(d: datetime, now: datetime, lag_days: int) -> bool:
+    """该数据日是否已过披露窗口（应已发布）。
+
+    沪市 lag=1：T+1 开市前(~08:00)发布；深市 lag=2：更晚一天。
+    用自然日粗判（节假日由交易所空表兜底），仅用于区分"未披露/真失败"。
+    """
+    due = datetime.combine((d + timedelta(days=lag_days)).date(),
+                           datetime.min.time()).replace(hour=9)
+    return now >= due
+
+
+def _classify(st: str, msg: str, expected: bool) -> tuple[str, str]:
+    """把 http404/empty 按披露窗口归一为 not_published 或 fail/empty。"""
+    if st in ("http404", "empty"):
+        if not expected:
+            return "not_published", "尚未到披露时间（正常，次日自动补）"
+        # 已过披露窗口仍缺 → 真异常
+        return "fail", f"已过披露窗口仍缺失：{msg}"
+    return st, msg
+
+
+def fetch_one(d: datetime, now: Optional[datetime] = None) -> dict:
+    now = now or datetime.now()
     ds8 = d.strftime("%Y%m%d")
     ds_iso = d.strftime("%Y-%m-%d")
     res = {"date": ds8}
 
     sse_dst = OUT_DIR / f"沪市两融_{ds8}.xls"
     st, msg = _download(SSE_URL.format(date=ds8), SSE_REFERER, sse_dst, MIN_BYTES_SSE)
+    st, msg = _classify(st, msg, _published_expected(d, now, lag_days=1))
     res["sse"] = f"{st}: {msg}"
 
     time.sleep(0.5)
@@ -106,6 +138,7 @@ def fetch_one(d: datetime) -> dict:
     szse_dst = OUT_DIR / f"深市两融_{ds8}.xlsx"
     st2, msg2 = _download(SZSE_URL.format(date=ds_iso, rnd=random.random()),
                           SZSE_REFERER, szse_dst, MIN_BYTES_SZSE)
+    st2, msg2 = _classify(st2, msg2, _published_expected(d, now, lag_days=2))
     res["szse"] = f"{st2}: {msg2}"
     return res
 
@@ -129,14 +162,12 @@ def main() -> int:
         # 周末/节假日没有两融数据：把目标回退到最近交易日，
         # 避免对非交易日发请求、把必然的 404 记成"下载失败"（实测周六踩过）。
         # 法定节假日仍由交易所空表兜底（_is_trading_day 只粗判周末）。
-        anchor = end
-        while not _is_trading_day(anchor):
-            anchor -= timedelta(days=1)
-        # 深市晚一天披露：额外回补前一个交易日，避免最新日永远缺
-        prev = anchor - timedelta(days=1)
-        while not _is_trading_day(prev):
-            prev -= timedelta(days=1)
-        days = sorted({prev, anchor})
+        # 回看最近5个交易日（含深市晚披露与长假延迟）：
+        # 旧版只取{前一交易日,anchor}两天，若交易所披露延迟超过窗口
+        # （如长假后），更早的已披露数据会永久漏抓（2026-11-22 实测深市
+        # 11-20 在周末未披露、周一后若窗口不覆盖即漏）。已存在的文件
+        # _download 自动 skip，扩大窗口不产生重复下载。
+        days = _recent_trading_days(end, 5)
 
     print("=" * 60)
     print("  沪深两融明细下载")
@@ -146,7 +177,7 @@ def main() -> int:
     print()
 
     OUT_DIR.mkdir(parents=True, exist_ok=True)
-    n_ok = n_empty = n_fail = 0
+    n_ok = n_pending = n_fail = 0
     for d in days:
         r = fetch_one(d)
         print(f"[{r['date']}]")
@@ -155,15 +186,16 @@ def main() -> int:
         for k in ("sse", "szse"):
             if r[k].startswith("ok") or r[k].startswith("skip"):
                 n_ok += 1
-            elif r[k].startswith("empty"):
-                n_empty += 1
+            elif r[k].startswith("not_published") or r[k].startswith("empty"):
+                n_pending += 1
             else:
                 n_fail += 1
         time.sleep(0.5)
 
     print()
-    print(f"完成：成功/已存在 {n_ok}，空表未披露 {n_empty}，失败 {n_fail}")
-    print("说明：深市通常比沪市晚一天披露，空表属正常，次日会自动补上。")
+    print(f"完成：成功/已存在 {n_ok}，未披露(正常等待) {n_pending}，真失败 {n_fail}")
+    print("说明：未披露=尚未到披露时间（沪T+1早间/深更晚），次日自动补；")
+    print("      真失败=已过披露窗口仍缺失或网络/接口异常，才需人工介入。")
     return 1 if n_fail else 0
 
 

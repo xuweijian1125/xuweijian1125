@@ -25,7 +25,7 @@ from typing import Any, Dict, List, Optional
 import numpy as np
 import pandas as pd
 
-SCRIPT_VERSION = "0.3.4"
+SCRIPT_VERSION = "0.3.9"
 TRADING_DAYS_PER_YEAR = 252
 CALENDAR_DAYS_PER_YEAR = 365
 MIN_HV_WINDOW = 20
@@ -110,6 +110,20 @@ MODULE_INFO = {
         "两者各自正确且产出均为年化波动率，03 的 iv_hv_ratio 相除同量纲，非缺陷",
         "v0.3.3: 定价参数经 _load_pricing_params() 从配置读取；"
         "该函数刻意吞异常，因 update_map.py 会 exec 本模块顶层",
+        "v0.3.6: 分桶优先级口径（AI/新人常问）——_classify_expiry_bucket 按每个标的"
+        "实际存在的到期月排序：1个月→该月记 near；2个月→[0]=near,[1]=far；"
+        "≥3个月→[0]=near,[-1]=far,中间记 mid（mid 不参与近月/远月的任何展示）。"
+        "**不做跨桶回退兜底**：某桶缺失即为空，不用其它桶补位，也不改标 near；"
+        "故近月缺失时 near_* 为 NaN，报告渲染「—」，这是刻意设计（缺失不冒充）。"
+        "_aggregate_walls 只按 (underlying, expire, strike) 汇总 gex 并按 |gex| 排名，"
+        "不产出 last_* 系列字段，也不为墙做兜底锚——墙缺失即无墙。",
+        "v0.3.6: OI/IV 缺失不再 fillna(0)、无效合约 gamma 不再置 0（均保留 NaN），"
+        "聚合全缺失时 gex 为 NaN 而非 0——避免 GEX 伪零被当成「无 Gamma 敞口」",
+        "v0.3.8(E3): HV 主路径改接采集簿 hv_raw（单位%，÷100 转年化小数）；"
+        "hv_raw 全 0 视为采集端未算完，HV 置缺失并告警；"
+        "--hist-close CSV 只补 hv_raw 缺失的标的，不覆盖采集簿值",
+        "v0.3.8(E16): contract_multiplier 缺失或非正直接报错阻断——"
+        "真实乘数=10000，fillna(1) 会让 GEX 低估约万倍，禁止用 1 顶替",
     ],
 }
 # ================================================================
@@ -220,8 +234,20 @@ def _compute_gex(df):
     iv = df["iv"]
     dte = df["dte"]
     strike = df["strike_price"]
-    oi = df["oi"].fillna(0.0)
-    mult = df["contract_multiplier"].fillna(1.0)
+    # v0.3.6: 缺失不冒充 0（用户真实性原则 2026-11-29）。
+    # 旧版 oi.fillna(0) 会让"未知持仓"变成"无 Gamma 贡献"，
+    # 汇总后产出误导性的 GEX 伪零。现保留 NaN，由下游 sum(skipna) 自然处理，
+    # 全部缺失时聚合结果为 NaN（渲染「—」）而非 0。
+    oi = df["oi"]
+    # v0.3.8(E16): 乘数缺失/非正 → 报错阻断，不再 fillna(1)。
+    # ETF 期权真实乘数=10000，填 1 会把 GEX 低估约一万倍；
+    # 「不影响符号方向」掩盖了量级错误，下游 gex_std/机制评分全部失真。
+    mult = pd.to_numeric(df["contract_multiplier"], errors="coerce")
+    bad_mult = mult.isna() | (mult <= 0)
+    if bad_mult.any():
+        raise ValueError(
+            f"contract_multiplier 缺失或非正的行数={int(bad_mult.sum())}（E16 阻断）。"
+            "乘数缺失时 GEX 会被低估约万倍，禁止用 1 顶替；请补齐采集数据后重跑。")
 
     valid = (spot > 0) & (iv > 0) & (dte > 0) & (strike > 0)
     d1 = pd.Series(np.nan, index=df.index)
@@ -235,7 +261,9 @@ def _compute_gex(df):
         np.log(spot.loc[valid] / strike.loc[valid]) + drift
     ) / (iv.loc[valid] * np.sqrt(dte.loc[valid]))
 
-    gamma = pd.Series(0.0, index=df.index)
+    # v0.3.6: 无效合约（IV/DTE/价格缺失）gamma 置 NaN 而非 0，
+    # 避免"无法计算"被渲染成"Gamma 为零"，进而在汇总时产出 GEX 伪零。
+    gamma = pd.Series(np.nan, index=df.index)
     # 含分红时的 gamma：e^{-qT}·φ(d1) / (S·σ·√T)
     # q=0 时退化为旧版 φ(d1)/(S·σ·√T)
     gamma.loc[valid] = (
@@ -288,7 +316,12 @@ def _compute_iv_skew(df):
 
 def _compute_iv_term_structure(df):
     rows = []
-    for (u, t), g in df.groupby(["underlying_code", "option_type_norm"]):
+    # v0.3.9(F-A): groupby 必须含 expire_date。原实现按 (标的, 类型) 分组，
+    # 把所有到期日的 ATM 行混在一起 mean()，每标的每类型只吐 1 个期限点
+    # （且 dte 是跨到期日的平均，口径本身错误），下游 03 要求 len(t) >= 2
+    # 才计算 term_near_far → 该列恒空。现按 (标的, 类型, 到期日) 分组，
+    # 每个到期日一个期限点，并输出 expire_date 键供下游核对。
+    for (u, t, e), g in df.groupby(["underlying_code", "option_type_norm", "expire_date"]):
         g = g.dropna(subset=["iv", "dte", "moneyness"])
         if g.empty:
             continue
@@ -301,9 +334,10 @@ def _compute_iv_term_structure(df):
             atm = g.loc[[idx]]
         iv_m, dte_m = atm["iv"].mean(), atm["dte"].mean()
         if pd.notna(iv_m) and pd.notna(dte_m):
-            rows.append({"underlying_code": u, "option_type": t, "dte": dte_m, "iv": iv_m})
+            rows.append({"underlying_code": u, "option_type": t, "expire_date": e,
+                         "dte": dte_m, "iv": iv_m})
     if not rows:
-        return pd.DataFrame(columns=["underlying_code", "option_type", "dte", "iv"])
+        return pd.DataFrame(columns=["underlying_code", "option_type", "expire_date", "dte", "iv"])
     return pd.DataFrame(rows).sort_values(["underlying_code", "option_type", "dte"])
 
 
@@ -476,10 +510,52 @@ def run_compute(validated_dir, output_dir, data_date_str=None, hv_window=MIN_HV_
         m.add_warning("未传入数据日期，fallback 当天")
     m.data_date = str(data_date)
 
+    # v0.3.5: 真实验证利率接入计算层（用户授权 2026-11-23）。
+    # 只有「取到中债真实值且通过交叉验证」(verified/real) 才把真实利率入模；
+    # 否则沿用 config 的估算值。逐日标注 rf_label/rf_used，向前不向后：
+    # 每日重算时用该日自己的利率，历史不追溯改写。
+    global RISK_FREE_RATE
+    _rf_est = RISK_FREE_RATE
+    _rf_label = "estimated"
+    try:
+        from common.risk_free import get_rate_state, rate_label, LABEL_REAL
+        _d8 = data_date.strftime("%Y%m%d")
+        _st = get_rate_state(_d8)
+        if rate_label(_st) == LABEL_REAL:
+            RISK_FREE_RATE = float(_st["chinabond"]["yield_pct"]) / 100.0
+            _rf_label = "real"
+        else:
+            RISK_FREE_RATE = _rf_est
+    except Exception as _e:
+        RISK_FREE_RATE = _rf_est
+        m.add_warning(f"真实利率接入失败，沿用估算值: {type(_e).__name__}")
+    df["rf_used"] = RISK_FREE_RATE
+    df["rf_label"] = _rf_label
+    m.add_warning(f"利率口径: {_rf_label} r={RISK_FREE_RATE:.4%}"
+                  if _rf_label == "real" else
+                  f"利率口径: {_rf_label} r={RISK_FREE_RATE:.4%}（估算）")
+
     df = _build_basic_fields(df, data_date)
 
     if "hv" not in df.columns:
         df["hv"] = np.nan
+    # v0.3.8(E3): HV 主路径接采集簿 hv_raw（00 已映射「历史波动率%」列，单位%）。
+    # 原实现只认 --hist-close CSV，日常一键流程从不传该参数 → hv 恒 NaN、
+    # iv_hv_ratio 断链。现优先用 hv_raw/100 转小数（与 iv 同量纲）；
+    # 全 0 视为「通达信未算完」置 NaN+告警（宁缺勿假，与原始数据门禁同哲学）。
+    # CSV 路径保留为次级补充：只填仍缺的标的，不覆盖采集簿值。
+    if "hv_raw" in df.columns:
+        _hvr = pd.to_numeric(df["hv_raw"], errors="coerce")
+        _nz = _hvr[_hvr.notna() & (_hvr != 0)]
+        if _hvr.notna().any() and _nz.empty:
+            m.add_warning("hv_raw 全为 0：视为采集端未算完，HV 置缺失（E3）")
+        elif not _nz.empty:
+            df["hv"] = (_hvr / 100.0).where(_hvr != 0)
+            _no_hv = sorted(df.loc[df["hv"].isna(), "underlying_code"].dropna().unique())
+            if _no_hv:
+                m.add_warning(f"以下标的 hv_raw 缺失/为0，HV 记缺失: {_no_hv}（E3）")
+        else:
+            m.add_warning("hv_raw 全缺失，HV 待 CSV 补充或记缺失（E3）")
     if hist_close_path and Path(hist_close_path).exists():
         try:
             close_df = pd.read_csv(hist_close_path)
@@ -495,8 +571,10 @@ def run_compute(validated_dir, output_dir, data_date_str=None, hv_window=MIN_HV_
                     if len(sub) >= hv_window:
                         hv = _compute_hv(pd.to_numeric(sub[price_col], errors="coerce"), hv_window)
                         last = hv.dropna()
-                        if not last.empty:
-                            df.loc[df["underlying_code"] == u, "hv"] = float(last.iloc[-1])
+                        # v0.3.8(E3): CSV 只补 hv 仍缺失的标的，不覆盖采集簿 hv_raw 值
+                        _umask = (df["underlying_code"] == u) & df["hv"].isna()
+                        if not last.empty and _umask.any():
+                            df.loc[_umask, "hv"] = float(last.iloc[-1])
             else:
                 m.add_warning("历史收盘价 CSV 缺 date/code/close 列，HV 跳过")
         except Exception as e:

@@ -17,6 +17,14 @@
 - 不修改原始文件；
 - 不生成交易信号。
 
+v0.2.7 变更（2026-11-30，用户明确要求）：
+- **读文件与备注行剔除统一走 common/io_utils.py**：此前 _load_raw 与
+  common/raw_integrity.py 各实现一份（编码集合、分隔符、备注行口径都不同），
+  现收口为唯一入口 load_table()，本文件的 _load_raw/_detect_encoding 仅做转发。
+- 返回的 df 已剔除「#数据来源:通达信」备注行（此前靠 underlying_code 推断
+  顺带丢弃，属偶然正确）。
+- 其余校验阈值与判据逐项未动（MIN_ROWS/MAX_NULL_RATE/合理性校验全部保持）。
+
 v0.2.3 变更（相对 v0.2.2）：
 - _adapt_option_df 开头无条件保证 underlying_code 和 spot_price 两列存在；
 - underlying_code 推断失败时打印实际列名 + 文件名 + 名称样例，直接定位列名问题；
@@ -52,7 +60,7 @@ import pandas as pd
 # 常量与默认配置
 # ---------------------------------------------------------------------------
 
-SCRIPT_VERSION = "0.2.4"
+SCRIPT_VERSION = "0.2.7"
 
 # 主动剔除（流动性不足，缺现货价不算异常）
 EXPECTED_EXCLUDE = {"588080", "159919", "159922", "159901"}
@@ -134,10 +142,22 @@ MODULE_INFO = {
     ],
     "known_pitfalls": [
         "option_type映射必须用str(x).strip().upper()，x.upper()会因float崩溃",
+        "v0.2.7: 读文件与备注行剔除统一走 common/io_utils.load_table()，"
+        "本文件不再自带一份解析逻辑；改解析规则只改 io_utils 一处，"
+        "否则 raw_integrity 与 00_validate 会再次口径漂移",
         "_validate_contracts必须有return df，否则去重不生效",
         "重复合约去重不阻断，快照时间晚于当前只warning",
         "缺现货价标的：EXPECTED_EXCLUDE主动剔除走info，其余走warning",
         "PREFIX_MAP需含短前缀'科创50'/'科创板50'兜底",
+        "v0.2.6: _validate_value_plausibility 校验项清单（覆盖到字段在但数值荒谬）："
+        "① IV 取值种类≤2 种 或 IV 最大值<1%（疑似未计算/字段错位）；"
+        "② 某标的全部合约行权价相同（疑似列错位）；"
+        "③ 持仓量整列同值且≥20行（疑似填充/占位）；"
+        "④ 到期月数量>12 或 <2（常规3~6）；"
+        "⑤ 快照时间>3种取值（疑似混入不同时点）。"
+        "**只报 warning 不修数值、不阻断**——修数值等于伪造事实。"
+        "未覆盖：现价与期权隐含价背离、跨日行数突变、行权价间距异常，"
+        "如需可后续追加",
         "v0.2.3: _adapt_option_df 无条件保证 underlying_code/spot_price 两列存在，推断失败打印实际列名",
         "v0.2.3: run_validation 按 data_date 过滤 all_files，排除所有现货池文件（不只第一个）",
         "v0.2.2: _read_spot_map 扩充现货池列名候选，失败时打印实际列名",
@@ -253,41 +273,32 @@ def _safe_float_single(v) -> float:
 def _null_rate(series: pd.Series) -> float:
     return float(series.isna().mean())
 
+def _io_utils():
+    """延迟导入统一解析入口 common/io_utils.py（v0.2.7 起，读文件口径唯一）。"""
+    try:
+        from common import io_utils as m
+        return m
+    except Exception:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from common import io_utils as m
+        return m
+
 def _detect_encoding(path: Path) -> Tuple[str, str]:
-    for enc in ENCODINGS:
-        for sep in DELIMITERS:
-            try:
-                df = pd.read_csv(path, encoding=enc, sep=sep, nrows=5, dtype=str)
-                if len(df.columns) >= 3:
-                    return enc, sep
-            except Exception:
-                continue
-    raise ValueError(f"无法识别文件编码或分隔符: {path}")
+    return _io_utils().detect_encoding(path)
 
 def _load_raw(path: Path) -> Tuple[pd.DataFrame, str, str]:
-    suffix = path.suffix.lower()
-    if suffix == ".xlsx":
-        try:
-            return pd.read_excel(path, engine="openpyxl", dtype=str), "excel", ","
-        except Exception as e:
-            raise ValueError(f"xlsx 读取失败: {e}")
-    if suffix == ".xls":
-        try:
-            return pd.read_excel(path, engine="xlrd", dtype=str), "excel", ","
-        except Exception:
-            pass
-        for enc in ENCODINGS:
-            try:
-                df = pd.read_csv(path, sep="\t", encoding=enc, dtype=str)
-                if df.shape[1] > 3:
-                    return df, enc, "\t"
-            except Exception:
-                continue
-        raise ValueError(f"xls 无法读取（既非 Excel 也非制表符文本）: {path}")
-    if suffix == ".csv":
-        enc, sep = _detect_encoding(path)
-        return pd.read_csv(path, encoding=enc, sep=sep, low_memory=False, dtype=str), enc, sep
-    raise ValueError(f"不支持的文件类型: {path}")
+    """读取原始导出文件，返回 (df, encoding, separator)。
+
+    v0.2.7：**读文件与备注行剔除统一走 common/io_utils.py**。
+    此前本函数与 common/raw_integrity.py 各写一份（编码集合、分隔符、
+    备注行剔除口径均不同），现收口为唯一入口，避免两处规则漂移。
+    返回的 df 已剔除 `#数据来源:通达信` 备注行。
+    """
+    iu = _io_utils()
+    res = iu.load_table(path)
+    if res.note_rows_dropped > 0:
+        print(f"[INFO][_load_raw] {path.name}: 剔除备注/空行 {res.note_rows_dropped} 行")
+    return res.df, res.encoding, res.separator
 
 def _find_col(df: pd.DataFrame, candidates: List[str]) -> Optional[str]:
     cols = [str(c).strip() for c in df.columns]
@@ -510,7 +521,70 @@ def _validate_contracts(df: pd.DataFrame, data_date: date, result: ValidationRes
         uniq = snap.dropna().dt.strftime("%Y-%m-%d %H:%M:%S").unique()[:5]
         result.add_warning(f"snapshot_time 样例: {list(uniq)}")
 
+    _validate_value_plausibility(df, data_date, result)
     return df
+
+
+def _validate_value_plausibility(df: pd.DataFrame, data_date: date,
+                                 result: "ValidationResult"):
+    """数值合理性校验（v0.1.6，2026-11-29）。
+
+    背景：此前只校验"文件在、格式对、字段非空"，不校验数值本身是否合理
+    （技术债 #8）。文件完整性门禁拦不住"字段都在但数值荒谬"的情况，
+    例如 IV 全为 0.01%、行权价与现货差三个数量级、持仓量整列同一值。
+
+    设计原则（对齐真实性原则）：只报不修。异常统一记 warning 并在报告中
+    如实展示，绝不静默修正或填充——修正数值等于伪造事实。
+    """
+    n = max(len(df), 1)
+
+    # 1) IV 分布合理性：真实期权 IV 极少全为同一常数（多为"未计算"的残留值）
+    if "iv" in df.columns:
+        iv = _safe_float(df["iv"])
+        iv = iv.where(iv <= IV_MAX, iv / 100.0)
+        v = iv.dropna()
+        if len(v) >= 10:
+            if v.nunique() <= 2:
+                result.add_warning(
+                    f"IV 取值种类过少（{v.nunique()} 种，{len(v)} 行）——"
+                    f"疑似未计算或占位值，请核对导出是否完整")
+            if v.max() < 0.01:
+                result.add_warning(
+                    f"IV 最大值仅 {v.max():.4%}，期权 IV 不应如此低——疑似字段错位")
+
+    # 2) 行权价聚集度：同一标的全部合约行权价相同 → 解析错列
+    if all(c in df.columns for c in ("strike_price", "underlying_code")):
+        g = df.groupby("underlying_code")["strike_price"].nunique()
+        flat = g[g <= 1]
+        if len(flat) and len(g) >= 1:
+            result.add_warning(
+                f"以下标的全部合约行权价相同（疑似列错位）: {list(flat.index)[:5]}")
+
+    # 3) 持仓量整列同值：真实市场各合约 OI 必有差异
+    if "oi" in df.columns:
+        oi = _safe_float(df["oi"])
+        v = oi.dropna()
+        if len(v) >= 20 and v.nunique() == 1:
+            result.add_warning(
+                f"持仓量整列为同一值 {v.iloc[0]}（{len(v)} 行）——疑似填充或占位")
+
+    # 4) 到期日跨度：单日快照通常覆盖 3~6 个到期月，过多或过少都异常
+    if "expire_date" in df.columns:
+        exp = df["expire_date"].apply(_parse_date_maybe).dropna()
+        n_exp = exp.nunique()
+        if n_exp and (n_exp > 12 or n_exp < 2):
+            result.add_warning(
+                f"到期月数量异常: {n_exp} 个（常规 3~6 个），请核对数据完整性")
+
+    # 5) 快照时间离散度：整批应来自同一次行情快照
+    if "snapshot_time" in df.columns:
+        snap = df["snapshot_time"].apply(_parse_datetime_maybe).dropna()
+        if len(snap) and snap.nunique() > 3:
+            result.add_warning(
+                f"快照时间有 {snap.nunique()} 种取值（应为同一次快照）——"
+                f"疑似混入了不同时点的数据")
+
+    return
 
 def _validate_future_leakage(df: pd.DataFrame, data_date: date, result: ValidationResult):
     if "expire_date" in df.columns:

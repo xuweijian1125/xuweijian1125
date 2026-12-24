@@ -56,7 +56,7 @@ from common.mechanism_state import (
 )
 from common.paths import get_reports_dir, get_latest_reports_dir
 
-SCRIPT_VERSION = "0.6.19"
+SCRIPT_VERSION = "0.6.20"
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 _PROJECT_ROOT_ENV = os.environ.get("OPTION_PROJECT_ROOT", "").strip()
@@ -87,7 +87,6 @@ MODULE_INFO = {
         "_collect_signals_for", "_signal_line", "_proxy_mech_for",
         "_fmt_direction", "_fmt_wall_dist", "_fmt_own_label",
         "_minor_proxy_notes",
-        "_load_causal_stats", "_causal_glossary_lines",
         "_fmt_shape_line", "_rebalance_note",
         "_data_dictionary", "_dict_lookup",
         "weather_commentary(已废弃,不再调用)",
@@ -168,9 +167,6 @@ MODULE_INFO = {
         'v0.6.4: 次要代理破墙旁证须进信号栏/一句话单列(不计信号)——外部意见曾建议改协议抹掉该信息，'
         '违背尊重事实原则被否；真实市场旁证要呈现，只是不计风险计数(_minor_proxy_notes)',
         'v0.6.4: 518880结构行须补自身标签G(商品类)使汇总表可复核；资金面否决口径A区可改判自身机制/B区只进信号清单',
-        'v0.6.14(E14): 术语速查表6行(GEX/压波动/放大波动/破PutWall/破CallWall/动量衰减)的样本数与效应值'
-        '改读06v当日causal_check结果(_load_causal_stats带日期校验)，不再写死660/0.0197/1.46%/仅3例/r=-0.22；'
-        '结果未就绪时退回不带数值的保守文案，保留未验证状态词',
         'v0.6.15(接线1/2/3): A/B区现货行后加形态透传行(_fmt_shape_line，不参与判定)；'
         'A区近/远月行与分位行、B区代理加权行加成交量口径PCR(_vol列，依赖03 v0.4.13/04 v0.2.9)；'
         '资金行后加指数调样窗口标注(_rebalance_note，纯weekday日历推算，6/12月第二个周五后下一交易日起5交易日，'
@@ -539,7 +535,7 @@ def _momentum_phrase(md, ret20, ret5):
 
     v0.4.15：按 20 日趋势方向分语境。
     v0.6.13（2026-11-29）：**删除"涨势加速/跌势加速"等延续暗示**。
-    06v 检验 C10 判定「反向」且经严格复核：
+    历史检验判定「反向」且经严格复核：
       整体 r = -0.219（预期正相关）
       按四分位：动量最强组(Q4) 后续5日均值 -4.13%，最弱组(Q1) -2.31%，
       **Q4-Q1 = -1.82pct，即动量越强后续反而越差**
@@ -573,7 +569,7 @@ def _wall_gloss(state) -> str:
     588000 破PutWall 时解释与状态直接打架。
 
     v0.6.13（2026-11-29）：清除"下跌/上涨可能加速"的因果断言。
-    06v 检验显示——破PutWall后5日收益实测比钉区间高1.46%（方向相反），
+    历史检验显示——破PutWall后5日收益实测比钉区间高1.46%（方向相反），
     破CallWall 仅3例且全在样本末日、无后续数据。既然驱动力未证实，
     这里只陈述位置，不下加速判断。
     """
@@ -643,7 +639,7 @@ def weather_commentary(r):
     elif ns in ("破PutWall", "破CallWall"):
         _verb = "跌破" if ns == "破PutWall" else "涨破"
         # v0.6.13：去掉"注意放大"——"破墙会放大波动"是机制假设，
-        # 06v C3/C4 均未通过检验（C3 实测方向相反，C4 无后续样本）。
+        # 历史检验两项均未通过（破Put墙实测方向相反，破Call墙无后续样本）。
         near.append(f"近月已{_verb}{ns[1:]}（位置事实，后续方向未验证）")
     else:
         near.append("近月Wall缺失")
@@ -1287,7 +1283,7 @@ def _mech_suffix(st: dict) -> str:
     if cov is not None and pd.notna(cov) and float(cov) < 1.0:
         out += f"⚠口径不全(牵制项仅覆盖{float(cov):.0%})"
     if status == "buffer_vetoed_by_deleverage":
-        # v0.2.4：06v 多混杂回归判该因果为 D（p=0.688，控制后消失），
+        # v0.2.4：此前多混杂回归判该因果为 D（p=0.688，控制后消失），
         # 故不再写「杠杆在撤→压制价格」，改为纯并列事实。
         out += ("⚠资金面与结构背离(期权结构偏牵制、融资余额5日大幅下降；"
                 "「去杠杆会压制价格」未通过混杂控制，仅作事实并列)")
@@ -1757,97 +1753,6 @@ def _write_latest_with_guard(content: str, data_date: str) -> bool:
         return False
 
 
-def _load_causal_stats(data_date):
-    """读 06v 当日因果检验结果，提取术语速查表要用的数字（E14）。
-
-    日期校验：payload['data_date'] 须等于 data_date（双方去连字符比较），
-    不符/缺失/读取失败一律返回 None——术语表退回不带数值的保守文案，
-    绝不拿旧日期的数字冒充当日结论（与 06r get_causal_payload 同口径）。
-    """
-    import json as _j
-    import re as _re
-    try:
-        cand = sorted((PROJECT_ROOT / "data" / "validation").glob("causal_check_*.json"))
-        if not cand:
-            return None
-        payload = _j.loads(cand[-1].read_text(encoding="utf-8"))
-        pd_date = str(payload.get("data_date", "")).replace("-", "")
-        if pd_date != str(data_date).replace("-", ""):
-            return None
-        by_id = {r.get("id"): r for r in payload.get("results", [])}
-        c1, c3, c4 = by_id.get("C1"), by_id.get("C3"), by_id.get("C4")
-        c10 = by_id.get("C10")
-        if not (c1 and c3 and c4 and c10):
-            return None
-        means = None
-        mm = _re.search(r"([+-]?\d+\.\d+)\s*vs\s*([+-]?\d+\.\d+)", str(c1.get("note", "")))
-        if mm:
-            means = (float(mm.group(1)), float(mm.group(2)))
-        return {
-            "c1_need": c1.get("n_needed"),
-            "c1_n1": int(c1.get("n1") or 0),
-            "c1_n2": int(c1.get("n2") or 0),
-            "c1_means": means,
-            "c3_effect": c3.get("effect"),
-            "c3_n1": int(c3.get("n1") or 0),
-            "c4_n1": int(c4.get("n1") or 0),
-            "c10_r": c10.get("effect"),
-            "c10_n": int(c10.get("n") or 0),
-        }
-    except Exception:
-        return None
-
-def _causal_glossary_lines(cs):
-    """术语速查表中依赖 06v 数字的 6 行（E14：按当日数据生成）。
-
-    cs 为 _load_causal_stats 的返回值；None 时输出不带数值的保守文案，
-    保留「未验证」等状态词。返回顺序固定：
-    GEX / 压波动 / 放大波动 / 破PutWall / 破CallWall / 动量衰减。
-    """
-    if cs is None:
-        return [
-            "| GEX | 做市商对冲盘（按持仓量推断，非交易所披露） | 正=对冲方向偏卖方，负=偏买方。**「正GEX压波动」是机制假设，本系统未验证**（当日因果检验未就绪） |",
-            "| 压波动 | 正Gamma时做市商对冲方向与价格变动相反 | **未验证**。当日因果检验未就绪，暂无最新效应值 |",
-            "| 放大波动 | 负Gamma时做市商对冲方向与价格变动同向 | **未验证**。当日因果检验未就绪，暂无最新样本数 |",
-            "| 破PutWall | 价格跌破下沿 | 历史自测方向曾与常识相反；当日因果检验未就绪，**「必然加速下跌」未被证实** |",
-            "| 破CallWall | 价格涨破上沿 | 位置已在上方。**「上涨加速」无样本可验**（当日因果检验未就绪） |",
-            "| 动量衰减 | 5日涨幅−20日涨幅÷4 | 正=短期强于20日均速；跌势中为正意味着跌势放缓，不是加速。⚠**「强势延续」方向存疑**：当日因果检验未就绪 |",
-        ]
-    need = cs["c1_need"]
-    need_txt = f"{float(need):.0f}" if need is not None and need != float("inf") else "—"
-    if cs["c1_means"]:
-        m_pos, m_neg = cs["c1_means"]
-        vol_txt = (f"自测：正GEX后5日波动{m_pos:.4f} vs 负GEX {m_neg:.4f}，"
-                   "差异小于可检测水平，看不出压制")
-    else:
-        vol_txt = "自测差异小于可检测水平，看不出压制"
-    eff3 = cs["c3_effect"]
-    if eff3 is not None and float(eff3) > 0:
-        put_txt = (f"**实测方向与常识相反**：破墙后5日收益比钉区间高{float(eff3) * 100:.2f}%"
-                   f"（n={cs['c3_n1']}），虽未达可检测水平，但不能说「必然加速下跌」")
-    elif eff3 is not None:
-        put_txt = (f"自测：破墙后5日收益比钉区间低{abs(float(eff3)) * 100:.2f}%"
-                   f"（n={cs['c3_n1']}），方向与常识一致但未达可检测水平，不能说「必然加速下跌」")
-    else:
-        put_txt = "当日检验待数据，**「必然加速下跌」未被证实**"
-    r10 = cs["c10_r"]
-    if r10 is not None and float(r10) < 0:
-        mom_txt = (f"⚠**「强势延续」方向存疑**：自测 r={float(r10):.2f}（n={cs['c10_n']}），"
-                   "动能越强后续5日反而越差")
-    elif r10 is not None:
-        mom_txt = (f"自测 r={float(r10):.2f}（n={cs['c10_n']}），"
-                   "「强势延续」未获统计支持，仍不作方向依据")
-    else:
-        mom_txt = "⚠**「强势延续」方向存疑**：当日检验待数据"
-    return [
-        f"| GEX | 做市商对冲盘（按持仓量推断，非交易所披露） | 正=对冲方向偏卖方，负=偏买方。**「正GEX压波动」是机制假设，本系统未验证**[C1：需每组{need_txt}样本，现有{cs['c1_n2']}] |",
-        f"| 压波动 | 正Gamma时做市商对冲方向与价格变动相反 | **未验证**。{vol_txt} |",
-        f"| 放大波动 | 负Gamma时做市商对冲方向与价格变动同向 | **未验证**。自测同样看不出放大；且负GEX样本仅{cs['c1_n2']}个，几乎无法检验 |",
-        f"| 破PutWall | 价格跌破下沿 | {put_txt} |",
-        f"| 破CallWall | 价格涨破上沿 | 位置已在上方。**「上涨加速」无样本可验**（仅{cs['c4_n1']}例且均在样本末日，尚无后续数据） |",
-        f"| 动量衰减 | 5日涨幅−20日涨幅÷4 | 正=短期强于20日均速；跌势中为正意味着跌势放缓，不是加速。{mom_txt} |",
-    ]
-
 def run(features_dir: str, data_date: str, output_dir: Optional[str] = None) -> int:
     feat_path = Path(features_dir)
     pct_file = feat_path / f"features_pct_{data_date}.parquet"
@@ -1966,23 +1871,25 @@ def run(features_dir: str, data_date: str, output_dir: Optional[str] = None) -> 
         lines.append(f"| 形态编码官方对照 | {_pairs} | 官方来源：SHAPE_SHORT函数说明（用户提供，2026-12-01）；14=其它形态即无法归类 |")
     else:
         lines.append("| 形态编码 短/中/长 | 采集源（通达信）的短中长期形态数字编码 | 编码透传展示，含义以采集源为准，官方名称未确认前不作释义、不参与任何判定 |")
-    # v0.6.14（E14）：以下 6 行术语的样本数/效应值改读 06v 当日结果，不再写死
-    _cs = _load_causal_stats(data_date)
-    _gl = _causal_glossary_lines(_cs)
-    lines.append(_gl[0])
-    lines.append(_gl[1])
-    lines.append(_gl[2])
+    # v0.6.20（2026-12-24）：因果检验能力线整体移除，系统以解读市场情绪为方向。
+    # 原 6 行术语的样本数/效应值来自当日因果检验结果，现无数据来源，
+    # 改为不依赖任何检验数字的静态保守文案，保留「未验证」状态词。
+    # 这 6 行是术语速查表的数据行（表头与分隔行在其上方，不在此处），
+    # 逐行 append，行数变化不影响表结构，故整块内联而非移除。
+    lines.append("| GEX | 做市商对冲盘（按持仓量推断，非交易所披露） | 正=对冲方向偏卖方，负=偏买方。**「正GEX压波动」是机制假设，本系统未验证** |")
+    lines.append("| 压波动 | 正Gamma时做市商对冲方向与价格变动相反 | **未验证**：此前自测差异小于可检测水平，看不出压制 |")
+    lines.append("| 放大波动 | 负Gamma时做市商对冲方向与价格变动同向 | **未验证**：此前自测同样看不出放大，且负GEX样本极少、几乎无法检验 |")
     lines.append("| PutWall | 下方持仓最集中的行权价 | 下方持仓密集处，**不是价格支撑位**——「跌破就加速跌」是假设，本系统实测未支持 |")
     lines.append("| CallWall | 上方持仓最集中的行权价 | 上方持仓密集处，**不是价格阻力位**——「突破就加速涨」是假设，本系统尚无可验证样本 |")
     lines.append("| 钉区间 | 价格夹在两墙之间 | 箱体震荡，等突破 |")
-    lines.append(_gl[3])
-    lines.append(_gl[4])
+    lines.append("| 破PutWall | 价格跌破下沿 | 历史自测方向曾与常识相反（后续收益未更低），**「必然加速下跌」未被证实** |")
+    lines.append("| 破CallWall | 价格涨破上沿 | 位置已在上方。**「上涨加速」无样本可验** |")
     lines.append("| 期限差 | 近月减远月 | 正=近月更紧，负=远月更紧 |")
     lines.append("| 分位 | 当前值在历史排第几 | 高=贵，低=便宜 |")
     lines.append("| 冷启动 | 样本<60天 | 分位别当真，只看趋势 |")
     lines.append("| 量比 | 开市后每分钟平均成交量÷过去5个交易日每分钟平均成交量 | 大=热闹，小=冷清；官方口径（红宝书13） |")
     lines.append("| 量比趋势 | 今日量比÷前5日量比均值（不含今日） | >1.2=较前5日放量，与上面的量比是两个指标 |")
-    lines.append(_gl[5])
+    lines.append("| 动量衰减 | 5日涨幅−20日涨幅÷4 | 正=短期强于20日均速；跌势中为正意味着跌势放缓，不是加速。⚠**「强势延续」未获支持**：此前自测动量最强组后续5日反而更差、且分时段方向不稳定，故只作速度描述 |")
     lines.append("| 远月 | 次月合约（不是最远月） | 末月持仓常不足2%，另列末月备查 |")
     lines.append("| 主力净比 | 主力净额÷自由流通市值×100（主力=超大单+大单） | 正=大资金进，负=大资金出；官方口径（红宝书20），别与主力占比（净额÷总金额×100）混淆 |")
     lines.append("| 方向分 | 5个现货指标多日综合投票 | -1~+1=中性，≤-2=偏弱，≥+2=偏强；看多日水平，与当日涨跌、动量速度是不同口径，可并存不矛盾 |")
@@ -1993,7 +1900,7 @@ def run(features_dir: str, data_date: str, output_dir: Optional[str] = None) -> 
     lines.append("| 机制 疑似共振 | 多个通道同时偏放大 | ⚠暂定：同质化数据未足，不是完整共振结论 |")
     lines.append("| 机制 中性 | 两边都不明显 | 没有明确的结构偏向 |")
     lines.append("| 机制 牵制存疑 | 期权结构说压波动，但杠杆资金在撤 | 两股力量相反，别把牵制当安全垫；评分未改，只是标签降级 |")
-    lines.append("| ⚠资金面与结构背离 | 去杠杆压力≥0.60 时把牵制改判存疑 | 即余额5日跌幅≥9%；与\"快速去杠杆\"的10%是两个阈值。**这是「结构说压波动、杠杆在撤」的事实并列，不是「杠杆会压制价格」的因果**——06v 多混杂回归判该因果 D 级（p=0.69，控制大盘等变量后消失）。**仅A区自身机制改判**；B区本标的资金面背离独立列示于信号清单，不改判代理机制 |")
+    lines.append("| ⚠资金面与结构背离 | 去杠杆压力≥0.60 时把牵制改判存疑 | 即余额5日跌幅≥9%；与\"快速去杠杆\"的10%是两个阈值。**这是「结构说压波动、杠杆在撤」的事实并列，不是「杠杆会压制价格」的因果**——此前多混杂回归判该因果 D 级（p=0.69，控制大盘等变量后消失）。**仅A区自身机制改判**；B区本标的资金面背离独立列示于信号清单，不改判代理机制 |")
     lines.append("| ⚠墙失守否决 | 近月已破Put墙时把牵制改判存疑 | 墙失守后箱体前提不成立。**A区**自身破墙即触发；**B区**仅主代理破墙才触发，次要代理破墙不否决 |")
     lines.append("| ⚠口径不全 | 牵制评分有分量缺失 | 剩余分量被重新归一，分数偏高，读时要打折 |")
     lines.append("| 放大/牵制分 | 机制相对评分（0~1） | **是评分不是概率**，牵制1.00≠确定压波动，只表示结构偏向最强，勿当确定性 |")

@@ -205,6 +205,17 @@
 
 格式：`[日期][脚本] 坑描述 → 预防措施`
 
+- [2026-12-24][tests] **夹具绕过生产链路，两处恒空 bug 被掩盖 33 天**。`test_p3_data_chain.py` 的 E4 用手工 `_ts_df()`（每类型 2 个 dte 点、无 `expire_date` 列）直接喂 `aggregate_option_features`，**从不调用 02 的 `_compute_iv_term_structure`**，所以 `len(t) >= 2` 在测试里永远成立，而生产路径因 groupby 缺 `expire_date` 只吐 1 个期限点 → `term_near_far` 恒空；`_agg_ind()` 又把 `expire_date` 与 `_expire_date` 设成同一紧凑串、skew 一律传空 DataFrame，从未复现「短横线 vs 紧凑串」失配 → `skew_near` 恒空。→ 凡断言下游消费列非空的测试，夹具必须走**上游脚本的真实输出**，不得手工构造上游产物；构造前先核对落盘格式（本例 02 line 592-595 把 `_expire_date` 转成 isoformat，与 skew 的紧凑串不同源）。守护测试：`tests/test_emotion_chain_fix.py`（5 项，含 02→03 端到端）。
+- [2026-12-24][apply_staging] **一次只处理单个 target**。`_apply_incremental(current_dir, new_dir, changes)` 只对一份改动声明生效，声明里塞多个 target 会被静默忽略或报错。→ 多脚本改动分次发布（本次 02 走 v0.3.39、03 走 v0.3.40），每次发完再准备下一份声明。
+- [2026-12-24][capture_baseline] **发布后漏跑基线捕获，下次预检必炸**。基线 `snapshots/baseline_LATEST.json` 停在旧版本时，`preflight_check` 会把上一版的正常函数增删当成本次违规（本次报 3 个假错误：06 删除 `_causal_glossary_lines`/`_load_causal_stats`、05 版本号未递增）。→ 每次 switch 之后立即重跑 `capture_baseline.py`；改基线前先备份旧基线（本次 `baseline_v0.3.37_备份_20261224.json`）。
+- [2026-12-24][auto_version] **只回写版本号，不回写函数体**。`sync_changed_scripts` 把工作区 `code/` 的 `SCRIPT_VERSION` 改成新版，但函数体仍是旧的，形成「版本号已升、代码未改」的不一致中间态（本次 `code/02` 显示 v0.3.9 而 groupby 仍是旧实现）。→ 发布收尾必须从 `releases/<新版>/code/` **手动回拷**改过的脚本到工作区 `code/`，并核对 sha256；回拷后清 `__pycache__` 再跑 `tests/verify_dual_dir_consistency.py`。
+- [2026-12-24][switch_version/rollback] **两个脚本都只改 `releases/current.txt`，无任何文件同步**。切版本不会把工作区 `code/` 变成该版本内容，回滚同理。→ 切换/回滚后都要自己决定是否需要回拷 `code/`，不能假设工作区已跟随。
+- [2026-12-24][apply_staging] **版本号由 `current.txt` 推导，不能跳号**。`_next_version()` 取当前版本的下一号，目标版本已存在时直接报「目标版本已存在」（本次想发 v0.3.40 但 current 还在 v0.3.38，须先 switch 到 v0.3.39 并重捕基线）。→ 发布顺序固定为：声明 → apply_staging → preflight → postflight → switch → 回拷 code/ → capture_baseline，不可省略任一步。
+- [2026-12-24][03] **参数名是 `--features-dir` / `--indicators-dir`，没有 `--output-dir`**。误传 `--output-dir` 报 `unrecognized arguments`。→ 跑脚本前先 `--help` 或读 argparse 段确认参数名；`patch_apply.py` 也无 `--check-only`，dry-run 要用 `--output` 写临时文件再做 AST 校验与 diff。
+- [2026-12-24][postflight] 报告目录隔离已生效：`postflight_check` 跑 `06_report.py --output-dir verify_tmp` 并设 `OPTION_LATEST_REPORTS_DIR`/`OPTION_REPORTS_DIR`，不会写穿真实日报目录（与历史 F21 记录的旧行为不同，本版无需先备份日报）。
+
+- [2026-11-30][apply_staging/patch_apply] **`common/` 子目录下的文件改不了增量发布**。`apply_staging._apply_incremental` 的注释写着「支持 common/config.py 这种子路径」，但 `patch_apply.apply_changes_file` 的 target 校验只认纯文件名，两处口径不一致。实测写入 `"target": "common/option_direction.py"` 会报 `target 与源文件 option_direction.py 不一致`；写成 `"target": "option_direction.py"` 则报 `目标文件不存在: code\option_direction.py`（它只在 code/ 根下找）。**这是既有机制的限制，不要为此改 patch_apply**（改坏会导致所有发布失效）。→ 正确做法：需要发布 `common/` 下文件时，先 `Copy-Item` 到发布副本对应路径，再 switch_version；同步前后必须核对**语法可通过**、**函数清单与副本一致**（`ast` 比对新增/删除函数）、**无函数被删** 三项。已知影响文件：`common/option_direction.py`。
+- [2026-11-30][features] **raw 删了某天数据，features 及下游产物不会自动清**，形成源与产物不一致。实测 raw 已删 `20261106`，但 features/rates/scorecard/validation 共残留 11 个 `*20261106*` 文件；其中 `features_pct_20261106.parquet` 的 `near_skew`/`near_atm_iv` 全空（仅 close 完整），被 `glob("features_pct_*.parquet")` 读进统计后**把 15 天虚报成 16 天**。更严重的是分位门槛按 `len(past)` 计数，残日不贡献有效观测，等于**用空数据提前放行 PCT_MIN_HISTORY**，会产出假信号。→ 已双层修复：① 删除全部 11 个 1106 残留产物；② `build_signal_history` 增加残日剔除——按标的取 `near_skew`（A区）/`proxy_skew`（B区）`notna()` 过滤，空值日直接剔除而非 NaN 占位（占位会让"第N个观测"与"第N行"错位，分母仍失真）。回归测试：`tests/test_signal_tracking.py::test_gap_day_not_counted_toward_threshold`、`test_real_data_day_count_matches_raw`（后者要求统计天数不得超出 raw 实际日期）。副作用：518880（黄金ETF，proxy_skew 常年全空）被正确识别为无有效数据而移出统计，标的数 22→21。
 - [2026-11-11][peek] `BASE = Path(__file__).parent` 指向 `scripts/code/`，但 `DATA_DIR = scripts/data/`，`f.relative_to(BASE)` 崩 → BASE 改为 `PROJECT_ROOT`（`scripts/`），展示用 `_display_path` 包一层，失败回退绝对路径。v1.0.1 修复。
 - [2026-11-11][common/paths] `DEFAULT_CONFIG_FILE` 缺失，`from common.config import load_settings` 报 ImportError → 补 `CONFIG_DIR` / `DEFAULT_CONFIG_FILE = CONFIG_DIR / "settings.json"`。
 - [2026-11-11][common/config] `load_settings` 缺失，06/00/02/03 等 import 报 ImportError → 补 `DEFAULT_SETTINGS` / `_deep_update` / `load_settings`，带 try/except 回默认值。
@@ -216,7 +227,7 @@
 - [2026-11-09] 脚本含 if __name__ == "__main__": main()：exec 的 __name__ 不能是 "__main__"，否则会真的触发 main。
 - [2026-11-09] 脚本含 Path(__file__)：exec 的 __file__ 必须设成真实路径。
 - [2026-11-09][update_map] load_all_module_info 的 for 多缩进 4 格 → 已修复；exec 注入 __name__/__file__ 防 NameError。
-- [2026-11-09][SYSTEM_MAP] 人工区曾两层 MANUAL_START 嵌套 → extract_manual 加防御，已清理。
+- [2026-11-09][SYSTEM_MAP] 人工区曾两层人工维护起始标记嵌套 → extract_manual 加防御，已清理。**注意**：本条描述刻意不写出标记原文，因为 extract_manual 的 while 循环会把人工区内出现的「人工维护起始标记」字样当作嵌套残留，剥掉该字样之前的全部人工区内容（2026-12-24 重生成前发现并规避）。
 - [2026-11-09][06] B区 build_b_section 被砍成 3 行，丢失天气解读 → 替换时必须保留 anchors_b 全部锚点。
 - [2026-11-09][02] run_compute 被误删 → 整份替换时不能只选函数，要整文件。
 - [2026-11-09][00] float.upper() 崩溃 → option_type 映射用 str(x).strip().upper()。
@@ -271,6 +282,8 @@
 
 ## 当前模块版本矩阵
 
+> ⚠ **本表为 2026-11-10 历史快照，已停止维护**，与真实版本严重脱节（如 02 实为 v0.3.9、03 实为 v0.4.16、06 实为 v0.6.20）。最新模块版本、输入输出与关键函数一律以下方**自动区「模块清单」**为准（由 `update_map.py` 扫描各脚本 MODULE_INFO 自动生成，每次发布后重生成）。本表仅留作历史参考。
+
 | 脚本 | 版本 | 主要函数 |
 |---|---|---|
 | 00_validate.py | **0.2.5** | _adapt_option_df, _validate_contracts, _validate_schema, _validate_future_leakage, _read_spot_map, _infer_underlying |
@@ -290,6 +303,8 @@
 ---
 
 ## 数据积累进度
+
+> ⚠ **本表为 2026-11-10 历史快照，已停止维护**。实际数据积累进度以 `CHANGELOG.md` 头部「数据状态」行与每日日报为准（2026-12-24 已重建至 34 个交易日，2026-11-09 → 2026-12-24）。
 
 | 日期 | 交易日 | 备注 |
 |---|---|---|
@@ -367,6 +382,21 @@
 
 **每周末**：花 2 分钟核对「已知限制」是否需要转为「待办」。
 
+### B2B 精简版日报（2026-11-22，人工区，v0.4.0）
+
+- **模块**：`06b_b2b_report.py` v0.4.0，独立于完整版 06，复用其 `_load_structure_map` 与 features 数据，同源不重复实现。
+- **盘友圈文章稿（v0.4.0）**：`common/article_gen.py` 同源取数生成≥300字纯客观文章（方法/IV/墙位置/两融份额/数据质量/边界声明+风险声明），输出 `reports/盘友圈文章_{date}.md` + `最新盘友圈文章稿.md`，每日随日报更新、复制粘贴即发布；墙态中文原始值转客观表述；空数据兜底≥300字；失败降级不阻断。
+- **对外名称（v0.3.0）**：报告标题/PDF页眉为「市场结构数据日报 {date}」，不含 B2B/精简版字样；文件名仍为内部标识。
+- **微信长图（v0.3.0）**：`common/image_export.py` PIL渲染1080px宽PNG（微软雅黑/黑体/宋体回退，两遍排版测高），输出 `reports/b2b_report_{date}.png` + `最新B2B日报.png`；缺PIL/字体降级不阻断。
+- **排版（v0.2.0）**：逐标的分节（### 标题 + 现货/期权结构/数据质量/两融 分组短句），不堆大表格；字段口径为短句列表。
+- **PDF（v0.2.0）**：`common/pdf_export.py` 经本机 Word 导出（MD→HTML→PDF），输出 `reports/b2b_report_{date}.pdf` + `最新B2B日报.pdf`；无 Word/失败时降级保留 MD 不阻断。中文全走 UTF-8 文件防 COM 乱码，中间文件在纯 ASCII 临时目录。
+- **定位**：面向机构客户（量化私募/数据商/券商IT）的客观市场结构数据摘要，规避证券投资咨询合规风险。
+- **合规边界**：只呈现客观指标（IV/Skew/PCR/GEX/墙态/OI占比/流动性/两融客观变化/样本状态），剔除方向判断、看多风险信号、崩溃价、买卖建议、机制方向性解读。报告含「合规边界声明」。
+- **输出**：`reports/b2b_report_{date}.md` + `最新B2B日报.md`（日期守卫）。完整版 `最新日报.md` 不受影响。
+- **入口**：`生成B2B日报.bat`（双击/--date/--silent），经 pick_python 选解释器，pick_date 取默认日期。
+- **量纲坑**：chg/ret5/ret20/mainnet 已是百分数用 `_fmt_pct_direct`（不乘100）；share_chg_5d/两融/IV/OI 是0~1小数用 ×100。与 06 的 pct()/pct_ratio() 同口径。
+- **测试**：`tests/test_b2b_report.py` 21 项，含合规禁用词扫描（数据行严禁方向/操作词）、量纲回归、缺失降级。
+
 <!-- MANUAL_END -->
 
 ---
@@ -374,65 +404,98 @@
 <!-- AUTO_START：以下由 update_map.py 自动生成，勿手动修改 -->
 
 
-_自动生成时间：2026-11-16 09:22:52_
+_自动生成时间：2026-12-24 22:58:10_
 
 ### 模块清单
 
 | 脚本 | 版本 | 输入 | 输出 |
 |---|---|---|---|
-| 00_validate.py | 0.2.4 | data/raw/*.xls（上海期权/深圳期权/现货观察池） | data/validated/validated_{date}.parquet, data/validated/validation_{date}.json |
-| 02_compute_indicators.py | 0.3.4 | data/validated/validated_{date}.parquet | data/indicators/indicators_{date}.parquet, data/indicators/surface_{date}.parquet, data/indicators/walls_{date}.parquet, data/indicators/iv_skew_{date}.parquet, data/indicators/iv_term_structure_{date}.parquet |
-| 03_spot_features.py | 0.4.1 | data/indicators/indicators_{date}.parquet, data/indicators/iv_skew_{date}.parquet, data/indicators/iv_term_structure_{date}.parquet, data/raw/现货观察池*.xls | data/features/features_today_{date}.parquet, data/features/features_history.parquet |
-| 04_percentile.py | 0.2.5 | data/features/features_history.parquet | data/features/features_pct_{date}.parquet |
-| 05_validate_leadlag.py | 0.1.1 | data/features/features_history.parquet | data/validation/leadlag_report_{date}.xlsx |
-| 05b_structure_validation.py | 0.1.7 | data/features/features_history.parquet, data/indicators/indicators_{date}.parquet（可选） | data/validation/structure_{date}.parquet, data/validation/structure_events_history.parquet, data/validation/structure_report_{date}.xlsx, data/validation/structure_summary_{date}.md |
-| 06_report.py | 0.4.20 | data/features/features_pct_{date}.parquet, data/features/features_today_{date}.parquet | reports/daily_report_{date}.md（完整版归档）, 最新日报.md（完整版，根目录，每次覆盖，有日期守卫） |
-| 07_scorecard.py | 0.1.4 | data/features/features_history.parquet | data/scorecard/scorecard_{date}.xlsx, data/scorecard/scorecard_summary_{date}.md |
+| 00_validate.py | 0.2.7 | data/raw/*.xls（上海期权/深圳期权/现货观察池） | data/validated/validated_{date}.parquet, data/validated/validation_{date}.json |
+| 02_compute_indicators.py | 0.3.9 | data/validated/validated_{date}.parquet | data/indicators/indicators_{date}.parquet, data/indicators/surface_{date}.parquet, data/indicators/walls_{date}.parquet, data/indicators/iv_skew_{date}.parquet, data/indicators/iv_term_structure_{date}.parquet |
+| 03_spot_features.py | 0.4.16 | data/indicators/indicators_{date}.parquet, data/indicators/iv_skew_{date}.parquet, data/indicators/iv_term_structure_{date}.parquet, data/raw/现货观察池*.xls | data/features/features_today_{date}.parquet, data/features/features_history.parquet |
+| 04_percentile.py | 0.2.9 | data/features/features_history.parquet | data/features/features_pct_{date}.parquet |
+| 05_validate_leadlag.py | 0.2.3 | data/features/features_history.parquet | data/validation/leadlag_report_{date}.xlsx |
+| 05b_structure_validation.py | 0.1.13 | data/features/features_history.parquet, data/indicators/indicators_{date}.parquet（可选） | data/validation/structure_{date}.parquet, data/validation/structure_events_history.parquet, data/validation/structure_report_{date}.xlsx, data/validation/structure_summary_{date}.md |
+| 06_report.py | 0.6.20 | data/features/features_pct_{date}.parquet, data/features/features_today_{date}.parquet | reports/daily_report_{date}.md（完整版归档）, 最新日报.md（完整版，根目录，每次覆盖，有日期守卫） |
+| 06b_b2b_report.py | 0.4.13 | data/features/features_pct_{date}.parquet, data/features/features_today_{date}.parquet, data/validation/structure_{date}.parquet（经 06_report._load_structure_map） | reports/b2b_report_{date}.md（B2B 版归档）, 最新B2B日报.md（B2B 版，根目录，每次覆盖，有日期守卫） |
+| 06r_interpret_report.py | 0.5.0 | data/features/features_pct_{date}.parquet, data/validation/structure_{date}.parquet（经 06._load_structure_map） | reports/interpret_{date}.md（内部归档）, 最新解读报告.md（根目录） |
+| 07_scorecard.py | 0.1.16 | data/features/features_history.parquet | data/scorecard/scorecard_{date}.xlsx, data/scorecard/scorecard_summary_{date}.md |
 
 ### 锚点清单（替换时逐条对照）
 
 **06_report.py**
-- A区：资金, 近忧（近月）, 远虑（远月）, 伏笔（背离）, 天气解读, 当前天气, 近忧, 远虑, 伏笔, 资金
-- B区：当前天气, 持续性, 资金, 代理传导
-- 全局：免责声明, 背离模式说明
+- A区：资金, 近忧（近月）, 远虑（远月）, 伏笔（背离）, 分位（未验证）, 持续性, 本标的信号
+- B区：持续性, 资金, 代理传导, 本标的信号
+- 全局：免责声明, 背离模式说明, AI 阅读协议
+
+**06b_b2b_report.py**
+- 全局：合规边界声明, 数据质量与样本说明, 字段口径
 
 ### 保留功能清单
 
 **03_spot_features.py**
 - [ ] A区近远月聚合(near_*/far_*)
 - [ ] A区背离(term_slope_*/divergence_pattern/verdict/far_data_quality)
-- [ ] B区代理传导(proxy_*/PROXY_WEIGHTS硬编码)
+- [ ] B区代理传导(proxy_*/PROXY_WEIGHTS配置单源settings.json)
 - [ ] NO_PROXY_CODES含518880(黄金不适用)
 - [ ] v0.3.4: 现货池新增 share 列（份额），缺失时 NaN，不阻断
 - [ ] v0.3.6: 新增 last_*/all_*/mid_oi_share/near_far_oi_coverage/n_expiries，旧列一个不删
 
 **06_report.py**
 - [ ] A区近忧/远虑/伏笔三节
-- [ ] B区天气解读（当前天气+持续性+资金）
 - [ ] B区代理传导（未验证标记）
-- [ ] A区六层天气解读
+- [ ] 持续性单行（动量+量比趋势，原天气层唯一增量）
 - [ ] 日报归档到 reports/，根目录保留最新日报.md
-- [ ] v0.4.14: A/B 区各加“资金”行，天气解读加“资金”键
+- [ ] v0.5.0: 天气解读层已删除（纯复述），一句话瘦身为纯结论
+- [ ] v0.5.2: 信号汇总按标的，置于各标的标题下第一行（_signal_line）；全局汇总节已移除
+- [ ] v0.6.0: 一句话=方向+机制+信号清单全部看多/风险+样本提示，与清单完全同源；机制按归属取数(A自身/B代理)
+- [ ] v0.6.0: 同源风险合并(破墙+墙失守否决计1条)；B区自身资金面否决独立成条，不混入代理机制
+- [ ] v0.6.0: 结构汇总加统计范围+逐类明细；主代理标签不参与计数；方向格式统一为带符号分数
+- [ ] v0.6.1: F/H/G归类规则写明(F=四类且|chg|>5%双门槛,H=显著但未达F,G=无期权无显著份额)；明细附份额依据
+- [ ] v0.6.1: B区结构行加自身标签+主代理否决触发说明；A区一句话加近远月GEX矛盾提示；看多旁证/反向措辞
+- [ ] v0.6.2: 开头表述明确反向旁证不计信号；自身标签带代码+归类原因(_fmt_own_label)；术语补F_share_divergence
+- [ ] v0.6.3: AI可读性修复——未去杠杆改未触发否决、次要代理破墙旁证、全到期GEX负明示、AI阅读协议、冷启动硬标记
+- [ ] v0.6.4: 次要代理破墙旁证进信号栏/一句话单列(不计信号)；518880补自身标签G；资金面否决口径区分A/B区
+
+**06b_b2b_report.py**
+- [ ] 只呈现客观市场结构指标，不含方向判断/买卖建议/价格预测
+- [ ] A区自身期权结构表（IV/Skew/PCR/GEX/墙态/OI占比/流动性）
+- [ ] B区现货与份额客观数据表（无代理方向解读）
+- [ ] 两融客观变化（余额5日/偿还买入比），标注数据可用性
+- [ ] 冷启动与样本量显式标注，数据质量元信息
+- [ ] 复用 06_report._load_structure_map，与完整版同源
+- [ ] 日报归档 reports/，根目录保留最新B2B日报.md，日期守卫不回退
+
+**06r_interpret_report.py**
+- [ ] 判定逻辑全部复用规则层，本脚本零复制判定代码
+- [ ] 仅内部自用，不对外发布（合规红线）
+- [ ] 做多视角：结论落到能不能买/该不该加/要不要减
+- [ ] A区（自身期权观测）与B区（代理推算）严格分层，不合并计数
+- [ ] 每条判断标注证据强度（历史样本量）
 
 ### 关键函数清单
 
 - **00_validate.py**：_adapt_option_df, _validate_contracts, _validate_schema, _validate_future_leakage, _read_spot_map, _infer_underlying
 - **02_compute_indicators.py**：_compute_gex, _compute_surface_matrix, _compute_iv_skew, _compute_iv_term_structure, _aggregate_walls, _classify_expiry_bucket, _classify_moneyness_bucket
-- **03_spot_features.py**：aggregate_option_features, compute_divergence, compute_b_proxy_features, compute_proxy_conduction, merge_features, append_history
+- **03_spot_features.py**：aggregate_option_features, compute_divergence, compute_b_proxy_features, compute_proxy_conduction, merge_features, compute_box_features, append_history
 - **04_percentile.py**：compute_for_code, compute_derived, _pct_of, share_signal_of
-- **05_validate_leadlag.py**：build_targets, group_test, regression_test, event_study, walk_forward, sample_size_check
+- **05_validate_leadlag.py**：build_targets, group_test, regression_test, event_study, walk_forward, sample_size_check, lag_scan, strict_lag_verdict, _bh_fdr
 - **05b_structure_validation.py**：compute_structure_labels, define_events, compute_lead_time, stratified_event_study, conditional_hit_rate, baseline_compare, _share_signal_shared
-- **06_report.py**：weather_commentary, build_a_section, build_b_section, run, _get_direction_tag, _map_sky, _map_wind, _compose_term, interpret_row
-- **07_scorecard.py**：prepare, score_direction, score_wall, score_gex, score_momentum, score_share, summarize
+- **06_report.py**：build_a_section, build_b_section, run, _get_direction_tag, interpret_row, _persist_text, _wall_gloss, _capital_divergence_note, _collect_signals_for, _signal_line, _proxy_mech_for, _fmt_direction, _fmt_wall_dist, _fmt_own_label, _minor_proxy_notes, _fmt_shape_line, _rebalance_note, _data_dictionary, _dict_lookup, weather_commentary(已废弃,不再调用)
+- **06b_b2b_report.py**：run, build_b2b_report, _load_today, _build_a_table, _build_b_table, _build_quality_section, _fmt_iv, _fmt_skew, _fmt_pcr, _fmt_gex, _fmt_ratio, _wall_state_cn, _margin_cell, _sample_cell, _write_latest_with_guard, _read_latest_report_date, _shape_line
+- **06r_interpret_report.py**：run, build_verdict_block, build_stock_section, build_appendix, _verdict_a
+- **07_scorecard.py**：prepare, score_direction, score_wall, score_gex, score_momentum, score_share, score_margin, score_box_amp, score_box_life, summarize
 
 ### 坑清单（镜像，真坑在人工区）
 
 **00_validate.py**
 - option_type映射必须用str(x).strip().upper()，x.upper()会因float崩溃
+- v0.2.7: 读文件与备注行剔除统一走 common/io_utils.load_table()，本文件不再自带一份解析逻辑；改解析规则只改 io_utils 一处，否则 raw_integrity 与 00_validate 会再次口径漂移
 - _validate_contracts必须有return df，否则去重不生效
 - 重复合约去重不阻断，快照时间晚于当前只warning
 - 缺现货价标的：EXPECTED_EXCLUDE主动剔除走info，其余走warning
 - PREFIX_MAP需含短前缀'科创50'/'科创板50'兜底
+- v0.2.6: _validate_value_plausibility 校验项清单（覆盖到字段在但数值荒谬）：① IV 取值种类≤2 种 或 IV 最大值<1%（疑似未计算/字段错位）；② 某标的全部合约行权价相同（疑似列错位）；③ 持仓量整列同值且≥20行（疑似填充/占位）；④ 到期月数量>12 或 <2（常规3~6）；⑤ 快照时间>3种取值（疑似混入不同时点）。**只报 warning 不修数值、不阻断**——修数值等于伪造事实。未覆盖：现价与期权隐含价背离、跨日行数突变、行权价间距异常，如需可后续追加
 - v0.2.3: _adapt_option_df 无条件保证 underlying_code/spot_price 两列存在，推断失败打印实际列名
 - v0.2.3: run_validation 按 data_date 过滤 all_files，排除所有现货池文件（不只第一个）
 - v0.2.2: _read_spot_map 扩充现货池列名候选，失败时打印实际列名
@@ -447,6 +510,10 @@ _自动生成时间：2026-11-16 09:22:52_
 - v0.3.3: 补全 BS d1 的 (r-q)T 漂移项与 gamma 的 e^{-qT} 因子；旧版等价于强制 r=q=0，对远月/深实值合约有系统性偏差。默认 r=q=0 数值向后兼容，真实口径在 settings.json 的 pricing 段设置
 - v0.3.3: 年化口径澄清——HV 用交易日√252、BS 的 T 用日历日/365，两者各自正确且产出均为年化波动率，03 的 iv_hv_ratio 相除同量纲，非缺陷
 - v0.3.3: 定价参数经 _load_pricing_params() 从配置读取；该函数刻意吞异常，因 update_map.py 会 exec 本模块顶层
+- v0.3.6: 分桶优先级口径（AI/新人常问）——_classify_expiry_bucket 按每个标的实际存在的到期月排序：1个月→该月记 near；2个月→[0]=near,[1]=far；≥3个月→[0]=near,[-1]=far,中间记 mid（mid 不参与近月/远月的任何展示）。**不做跨桶回退兜底**：某桶缺失即为空，不用其它桶补位，也不改标 near；故近月缺失时 near_* 为 NaN，报告渲染「—」，这是刻意设计（缺失不冒充）。_aggregate_walls 只按 (underlying, expire, strike) 汇总 gex 并按 |gex| 排名，不产出 last_* 系列字段，也不为墙做兜底锚——墙缺失即无墙。
+- v0.3.6: OI/IV 缺失不再 fillna(0)、无效合约 gamma 不再置 0（均保留 NaN），聚合全缺失时 gex 为 NaN 而非 0——避免 GEX 伪零被当成「无 Gamma 敞口」
+- v0.3.8(E3): HV 主路径改接采集簿 hv_raw（单位%，÷100 转年化小数）；hv_raw 全 0 视为采集端未算完，HV 置缺失并告警；--hist-close CSV 只补 hv_raw 缺失的标的，不覆盖采集簿值
+- v0.3.8(E16): contract_multiplier 缺失或非正直接报错阻断——真实乘数=10000，fillna(1) 会让 GEX 低估约万倍，禁止用 1 顶替
 
 **03_spot_features.py**
 - v0.4.0 口径变更: _quality 移除 GEX占比条件，只看 far_oi/far_oi_share；GEX占比分母是净额非绝对值之和，不适合做质量判据(510500实测181.5%)
@@ -455,7 +522,7 @@ _自动生成时间：2026-11-16 09:22:52_
 - 文档与代码不一致(已核实): CHANGELOG 称 v0.3.5 新增 far_gex_share_v2(绝对值分母)，但 v0.2.19~v0.2.22 代码中均无此字段，勿据文档以为已实现
 - v0.3.6: direction_score 持平/缺失记0（原记-1），方向分会变，_vote 为唯一投票入口
 - v0.3.6: proxy_gamma_score 只取GEX符号不看量级，各代理同号时恒为±1.00，是设计取舍不是bug
-- PROXY_WEIGHTS是硬编码主观权重，报告必须标'未验证'
+- PROXY_WEIGHTS是主观权重（settings.json配置单源），报告必须标'未验证'
 - append_history必须按(date, code)去重，同日重跑不重复
 - _classify_expiry_bucket按标的分别分near/mid/far，不能全局分
 - B区代理依赖A区先算完
@@ -463,6 +530,16 @@ _自动生成时间：2026-11-16 09:22:52_
 - v0.3.3: find_spot_file 按 data_date 过滤现货池，不一致报错
 - v0.3.2: locate_indicators 指定date但文件不存在时返回None，禁止fallback最新文件
 - v0.3.4: 现货池份额列走 load_spot_pool 的 else 分支自动 _safe_float，无需改函数；share 原始值写进 features_history，变化率在 04 算
+- v0.4.2: proxy_wall_state 三段分档——|score|<0.05整体钉区间、0.05~0.2略偏X(多数仍钉区间)、>=0.2偏X破位；原<0.2一律钉区间会把515880的-0.10标成钉区间与负分数打架；只改文案不改墙分数值
+- v0.4.8(E12): proxy_skew/proxy_pcr 按有效观测数判缺失——有观测就输出(含真0)，全部缺失才记None；原 `if sum != 0 else None` 把加权恰好为0的真实中性观测误记缺失，下游分位/方向链路因此弃权
+- v0.4.9(E2): max_pain 认购/认沽损失公式对调修正——call 损失=max(k−Ki,0)、put 损失=max(Ki−k,0)，旧版两式相反导致最大痛点选错；历史 max_pain 值须重算
+- v0.4.9(E4): term_near_far 只在同 option_type 内比较近远月 IV（优先 CALL，不足 2 档用 PUT）；旧版跨 CALL/PUT 首尾相减把类型间天然 IV 差混进期限差；旧格式无类型列时退回旧行为
+- v0.4.9(E16): gex_std 名义金额的 contract_multiplier 缺失或非正直接报错——fillna(1) 会让名义金额低估约万倍、gex_std 虚高万倍
+- v0.4.10(P4): PROXY_WEIGHTS/DEFAULT_PROXY/NO_PROXY_CODES 改从 settings.json 严格加载（配置单源），不再硬编码；坏配置在导入期即抛 ConfigError 阻断，权重数值与原硬编码完全一致，仅来源归一
+- v0.4.11(P5/N1): 新增 compute_box_features 箱体识别（仅close,W=20）——band≤8%且|20日净涨幅|≤0.4×band且上下沿各≥2次贴沿判箱体；box_days连续天数；幅度预测=band，寿命预测仅历史完结箱体≥3段取中位数否则None；<20天全None标样本不足、20-59天置信低(冷启动)、≥60天正常；用截至前一日历史算箱体避免当日自我参照；只增box_*列失败不阻断
+- v0.4.12(P6/N5): compute_proxy_conduction 新增 proxy_weight_coverage（有数据代理权重和÷配置权重总和）；覆盖率<1时 proxy_confidence 追加「降置信:权重覆盖X%」标注；无可用代理记0.0、商品类无权益代理记None；黄金 NO_PROXY_CODES 明示维持不变
+- v0.4.13(接线1): 新增成交量PCR观测列 {near/mid/far}_pcr_vol/last_pcr_vol/all_pcr_vol/pcr_vol/proxy_pcr_vol（put成交量÷call成交量，call量≤0→NaN）；volume 列缺失（旧产物/测试fixture）时全部置NaN不阻断；仅观测+分位+报告展示，不进方向投票/信号判定/回归控制变量/机制标签；proxy_pcr_vol 沿用 E12 口径：有有效观测就输出(含真0)，全缺失才None
+- v0.4.16(F-B): skew_near 恒空修复——02 落盘 _expire_date 是短横线 isoformat('2026-12-23')，iv_skew.expire_date 是紧凑串('20261223')，aggregate_option_features 里直接 == 比对永不命中→skew_near 恒 NaN；现两侧 replace('-','') 归一后 join。连带 term_near_far(F-A, 见 02 v0.3.9)两列本是分位特征 04 PCT_FEATURES 成员，恒空＝两个情绪分位维度长期无输入
 
 **04_percentile.py**
 - v0.2.5: volratio_trend 分母改为 shift(1).rolling(5)（前5日不含今日）；历史值口径变更须重跑，原含今日会低估放量约10%
@@ -470,15 +547,19 @@ _自动生成时间：2026-11-16 09:22:52_
 - v0.2.4: 价格持平(ret5==0)且份额显著变动时判横盘吸筹/横盘派发，不再落空成无显著信号
 - 首日所有变化率全NaN是正常，第2天volratio_trend有值，第6天diff(5)有值
 - 分位窗口252，另有60/120辅助，MIN_SAMPLE=60标cold_start
-- _pct_of要求至少10个有效值才返回，否则NaN
+- _pct_of要求至少10个有效值才返回，否则NaN；current 本身为 NaN 时同样返回 NaN（不返回 0 分位）；有效值里 NaN 先剔除再比较，故分位样本量=非空历史值数，不等于历史天数（冷启动期两者差异大，勿混用）
 - v0.2.1: share_chg_5d 进 PCT_FEATURES；share_signal 四象限阈值 |share_chg_5d|<3% 记噪声
 - v0.2.1: share 原始值来自 03，04 只算变化率和信号，不回写 features_history
+- v0.2.9(接线1): PCT_FEATURES 追加 near_pcr_vol/far_pcr_vol/pcr_vol/proxy_pcr_vol（03 v0.4.13 产出的成交量PCR）；仅观测分位，不进信号判定；历史无此列自动置NaN；分位样本量同样受 _pct_of 至少10个有效值约束
 
 **05_validate_leadlag.py**
 - 样本<60天友好跳过，退出码0，不阻断
 - 样本不足只输出sample_size+status两个sheet
 - build_targets用T+1到T+h收盘价，不含T日，避免未来函数
 - 分组60天，回归120天，walkforward200天
+- v0.2.3(E5): 提前量扫描配对数原跨标的求和当n（5标的×60日虚增成300日），既骗过样本门槛又压低Bonferroni临界值；现lag_scan聚合与strict_lag_verdict统一取跨标的最大值（单标的有效配对日数口径）
+- v0.2.3(E5): 严格判定新增「峰值滞后」条件——峰值必须落在lag>0，lag=0同期相关不构成领先证据；此前峰值在lag0也可能判「支持领先」
+- v0.2.3(N4): 全部feature×target×lag档是一个检验家族，显著性判定改用BH-FDR校正后p（_bh_fdr，Benjamini-Hochberg 标准实现），Bonferroni临界值保留为对照列rho_critical，新增p_adj_peak列；无p_median列时退回Bonferroni口径。判定由四条变五条，个别原「支持领先」结论可能收紧
 
 **05b_structure_validation.py**
 - v0.1.4: share_signal 改为 import 04 的 share_signal_of，本地不再复制判定；04 缺失或版本不匹配直接抛错，不静默降级
@@ -535,9 +616,56 @@ _自动生成时间：2026-11-16 09:22:52_
 - v0.4.19: contested 标签(牵制存疑)——期权结构偏牵制但杠杆资金在撤，由 mech_state_status=buffer_vetoed_by_deleverage 触发
 - v0.4.19: _load_structure_map 是白名单，新增 margin_*/mech_deleverage_* 必须显式透传否则日报读不到
 - v0.4.20: 一句话资金分歧——份额是滞后5日指标，今日主力净流出或两融去杠杆时必须点出分歧，不得无条件称趋势有资金背书；interpret_row 新增可选 st 参数取结构行两融
+- v0.5.0: 解读逻辑重构——天气解读层删除(对数据区纯复述)，持续性保留为单行；一句话只给方向+机制+至多一个异常，不复述数字
+- v0.5.0: 资金分歧降级为显著份额信号的注脚，复用04的±3%噪声阈值，按ret5分反弹/下跌/横盘语境；主力净流出须≥0.3%、两融去杠杆须≥5%才触发，修复对噪声份额误报分歧
+- v0.5.0: 墙态括号解释走_wall_gloss随状态变化，不再写死钉区间；破墙文案补动词(已跌破/已涨破)，修复已PutWall残缺
+- v0.5.0: 方向行标注多日综合口径非当日快照；B区原现货动量标签实为方向分，已改名方向
+- v0.5.0: 机制新增墙失守否决(buffer_vetoed_by_wall_break)，近月破Put墙时牵制降级存疑，与崩溃价口径对齐
+- v0.5.0: 删除天气层属有意重构，snapshots/baseline_LATEST.json 锚点已同步更新；weather_commentary 保留函数体但不再调用
+- v0.5.1: 信号汇总只计明确判定(偏强/偏弱/显著份额/破墙/机制放大/存疑)，中性钉区间牵制不计；B区代理机制未验证不计入本标的信号，只计自身方向与份额；同一标的不同维度各计一条
+- v0.5.2: 信号汇总改为按标的(_signal_line)，置于各标的标题下第一行；全局今日信号汇总节已移除，基线锚点同步去掉该节、A/B区锚点加入本标的信号；计数口径与v0.5.1完全一致
+- v0.6.0: 尊重事实原则——矛盾可存在但须是真实市场分歧，不得技术制造。同源事件(破墙+墙失守否决)合并计1条；B区一句话机制走_proxy_mech_for(代理加权)与结构标签行同源，自身资金面否决只进信号清单/两融警示
+- v0.6.0: 结构汇总统计自身标签(含B区G/H)，主代理标签不参与计数；明细表逐类列代码可复核
+- v0.6.0: 两融余额5日=存量差、偿还/买入=当日流量，窗口不同，加杠杆+净偿还并存非矛盾；已加窗口说明
+- v0.6.0: 破墙距离用_fmt_wall_dist明示已失守，不用正号距离；方向用_fmt_direction剥离(弱)后缀
+- v0.6.1: F归类是双门槛(四类白名单 且 |share_chg_5d|>5%)，5%阈值经用户确认不可动；外部意见曾误判"F应为4"要把159859(+4.92%)/159611(-3.80%)移入F，实为≤5%应归H，已核实拒绝误改
+- v0.6.1: 汇总明细的份额依据从features_pct_{date}读(share_signal/share_chg_5d在04产出，不在features_today)
+- v0.6.1: B区自身标签取structure_map[code].label；主代理否决只看主代理状态，次要代理破墙不触发
+- v0.6.2: 反向旁证(主力净流出/未达否决阈值的两融去杠杆)是注脚不计信号，开头表述须明示以免与"完全同源"字面冲突
+- v0.6.2: 自身标签用_fmt_own_label带代码+原因(F/H/G)，H区分"四类但≤5%"与"顺势类非背离"，与汇总表逐字对应
+- v0.6.3: "未去杠杆"是事实错误(主代理可能去杠杆只是未达9%阈值)，改"未触发否决"；未触发否决≠无风险
+- v0.6.3: 术语表F行绝对值符号|5日变化|的竖线会截断Markdown表格，改"5日变化绝对值>5%"
+- v0.6.3: 方向口径标签"缺失记偏弱"已过时(03 v0.3.6起_vote缺失记0)，头部改准确描述
+- v0.6.3: 全到期GEX为负时一句话明示放大风险未计入机制层，不笼统"净额待观察"；999999标"无份额数据"非"信号弱"
+- v0.6.4: 次要代理破墙旁证须进信号栏/一句话单列(不计信号)——外部意见曾建议改协议抹掉该信息，违背尊重事实原则被否；真实市场旁证要呈现，只是不计风险计数(_minor_proxy_notes)
+- v0.6.4: 518880结构行须补自身标签G(商品类)使汇总表可复核；资金面否决口径A区可改判自身机制/B区只进信号清单
+- v0.6.15(接线1/2/3): A/B区现货行后加形态透传行(_fmt_shape_line，不参与判定)；A区近/远月行与分位行、B区代理加权行加成交量口径PCR(_vol列，依赖03 v0.4.13/04 v0.2.9)；资金行后加指数调样窗口标注(_rebalance_note，纯weekday日历推算，6/12月第二个周五后下一交易日起5交易日，节假日误差可容忍——仅提示份额解读需谨慎，不改判定不计信号)；术语表加PCR_vol/指数调样窗口/形态三条
+- v0.6.16(接线3修正): 实测现货池原始表(通达信导出)短/中/长期形态是1~14数字编码而非文字描述，项目内无编码对照表——形态行与术语表改为"形态编码"原样透传，含义以采集源为准，本系统不猜编码含义不解读(不编造原则)；_fmt_shape_line输出文案同步改
+- v0.6.17(字典内置化): 机读数据字典_data_dictionary()内置本模块(发布机制不支持新文件，故不建common模块)；06b经importlib复用_fmt_shape_line自动生效。形态编码官方对照已由用户提供SHAPE_SHORT官方说明定案(2026-12-01，1倒V型反转…14其它形态)，status=confirmed；两版第三方解读在7/11/12号冲突已被官方表否定，不得再引用。人读源=项目根数据字典\两份md，与机读字典有同步义务，官方口径更新须两处同改。字典只供展示释义，不参与判定；文案须避开06b禁用词锁(test_b2b_report)
+- v0.6.18(官方口径核实): 官方文档库(help.tdx.com.cn/book.html)8份文档入库核实——主力净比旧文案"大单净流入÷成交额"实为主力占比口径，已改官方"主力净额÷自由流通市值×100"(红宝书20：主力=超大单≥3000手或90万元+大单≥1000手或30万元，按逐笔委托单大小)；量比改官方"开市后每分钟均量÷过去5日每分钟均量"(红宝书13，原文在期货行情字段表、属通用定义)；换手补×100与基金场内份额口径注；贝塔补官方函数BETA(N)、N取值官方未说明仍标透传；形态14名称经官方公式函数文档逐字复核一致、周期见红宝书30。份额/连涨天/距5日线/总金额单位官方文档未覆盖，维持透传不编造。同步改AI阅读协议第5条与术语表量比/主力净比两行；人读源新增行情与资金字段官方口径.md
+
+**06b_b2b_report.py**
+- 严禁加入方向/看多/看空/崩溃价/安全垫/买卖/抄底等含投资建议语义的词
+- 墙态只描述客观位置（区间内/跌破下沿/突破上沿），不写加速涨跌等操作暗示
+- 两融措辞用去杠杆/加杠杆（客观资金变化），不用强平（无法分离被动强平）
+- GEX 只给原始数值与正负，不解读为压波动/放大波动的操作结论
+- B区不呈现代理机制方向，只给本标的现货与份额客观数据
+- _load_today 与 06_report.run 同逻辑：pct 缺失时 fallback today 并标冷启动
+- 输出目录用绝对路径（PROJECT_ROOT/reports），不依赖 cwd
+- v0.4.12(接线3): _spot_lines 收盘价行后加形态透传行，同源复用 06_report._fmt_shape_line（_shape_line 惰性加载缓存，避免第二份实现）；形态是采集源描述，文案含不参与判定声明，无方向/建议词；B区仍不呈现代理解读
+
+**06r_interpret_report.py**
+- 本报告含判断性结论（看多/风险计数、机制判定），**禁止对外发布**
+- 判定口径改动必须改规则层，绝不能在本脚本另写一套
+- B区14个标的代理权重高度重合，其'破位'是同一大盘信号的重复，禁止当独立证据计数
+- 系统上线初期样本少，绝大多数规则未验证，不得写成已验证结论
+- v0.5.0(2026-12-24): 因果检验能力线整体移除，系统以解读市场情绪为方向。凡涉及机制驱动力的措辞一律标注「未经实证验证的机制假设」，禁止重新引入检验编号、样本需求、效应值等因果口径
 
 **07_scorecard.py**
+- v0.1.16(P5/N2+E7+E8): prepare 自算 momentum_decay（ret5−ret20/4，与 04 compute_derived 同公式）——04 只把该列写进 features_pct，features_history 无此列，score_momentum 原恒空跑；新增 score_box_amp/score_box_life 两维（幅度 hit=|实际振幅−band|/band≤0.3；时长无预测时 T+5 仍箱体、有预测时|实际剩余−预测|≤max(3,0.3×预测)），缺 box 列返回空表自动跳过；E8：cumulative 改复用 _dims（原硬编码五维漏 margin），detail 补 detail_margin/detail_box_amp/detail_box_life 三个 sheet
+- v0.1.15(E9): score_gex/score_margin 的基线 vol20 原用 rolling.std() 默认 ddof=1，与待判量 fwd_vol 的 np.nanstd(ddof=0) 自由度不一致，基线被放大 √(20/19)≈2.6%，令「低于基线」偏易命中、「高于基线」偏难命中；现统一 std(ddof=0)，两维命中率数值会轻微变化
 - 需要至少6天数据(T+1到T+5验证)，不足只输出status占位
+- 样本不足时「占位」与「出数」的区分（AI/新人常问）：各 score_* 只累计 fwd_ret 可算且标签有效的行——样本不足时返回空表或极少行，汇总命中率随之空/不可用，**不填默认值、不伪造 0%**；同时以 n<20 标「不可信」、n<MIN_EVENTS_PER_LABEL 标 insufficient，即「有数字但明示不可下结论」，而非用占位数字冒充结果
 - 命中率高≠能赚钱，只看方向不看赔率
 - 样本<20时命中率不可信
 - HORIZON=5固定，VOL_LOOKBACK=20
@@ -556,7 +684,10 @@ _自动生成时间：2026-11-16 09:22:52_
 - python: 3.14.3
 - os: Windows 11
 - machine: AMD64
-- mem_total_gb: 需 pip install psutil
+- mem_total_gb: 63.6
+- mem_available_gb: 43.2
+- cpu_cores: 8
+- cpu_threads: 16
 
 
 <!-- AUTO_END -->

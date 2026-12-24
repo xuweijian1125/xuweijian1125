@@ -43,7 +43,8 @@
   },
   "display": {
     "use_direction_v2": false,
-    "term_style": "plain"
+    "term_style": "plain",
+    "_note_use_direction_v2": "当前为死代码：03 从未产出 direction_tag_v2/direction_score_v2 列，改 true 不生效（仍走旧列 fallback）。保留接口是为将来真做 v2 口径，详见 06._get_direction_tag 的说明。"
   },
   "scorecard": {
     "use_gex_std_v2": false
@@ -160,6 +161,6 @@
       "liquidity": 0.1,
       "deleverage": 0.1
     },
-    "margin_dir": "D:/办公文件/融资融券数据"
+    "margin_dir": "D:/办公文件/期权市场观测/project/scripts/data/margin"
   }
 }

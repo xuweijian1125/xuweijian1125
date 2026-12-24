@@ -16,6 +16,9 @@ for /f "usebackq delims=" %%i in (`python code\pick_python.py 2^>nul`) do set "P
 if not defined PY set "PY=python"
 "!PY!" code\fetch_margin.py
 echo.
+echo [RATE] fetch + cross-validate risk-free rate ...
+"!PY!" code\fetch_rates.py
+echo.
 echo ------------------------------------------------------------
 echo   Done.
 echo ------------------------------------------------------------
@@ -39,6 +42,8 @@ set "PY="
 for /f "usebackq delims=" %%i in (`python code\pick_python.py 2^>nul`) do set "PY=%%i"
 if not defined PY set "PY=python"
 "!PY!" code\fetch_margin.py >> "%LOGFILE%" 2>&1
+echo [RATE] fetch + cross-validate risk-free rate >> "%LOGFILE%"
+"!PY!" code\fetch_rates.py >> "%LOGFILE%" 2>&1
 goto :eof
 
 :silent_nopy
