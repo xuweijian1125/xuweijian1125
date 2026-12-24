@@ -177,7 +177,18 @@ def main() -> int:
         }
         print(f"  {name}: {len(ast_info['functions'])} 函数, v{info.get('version', '?')}")
 
-    latest_report = scripts_root / "最新日报.md"
+    # 2026-12-24 报告迁移：「最新日报.md」已从项目根移到「日报」文件夹。
+    # 复用 common.paths 的探测（env OPTION_LATEST_REPORTS_DIR > 探测「日报」 > 项目根回落），
+    # 与 06_report.py 的落盘口径同源，避免锚点采集位置与写盘位置分叉。
+    # 兼容：新位置没有时回落项目根（迁移前的旧基线/旧副本）。
+    try:
+        from common.paths import get_latest_reports_dir
+        _latest_dir = get_latest_reports_dir(scripts_root)
+    except Exception:
+        _latest_dir = scripts_root
+    latest_report = _latest_dir / "最新日报.md"
+    if not latest_report.exists() and (scripts_root / "最新日报.md").exists():
+        latest_report = scripts_root / "最新日报.md"
     anchors = []
     if latest_report.exists():
         anchors = _extract_anchors(latest_report.read_text(encoding="utf-8"))

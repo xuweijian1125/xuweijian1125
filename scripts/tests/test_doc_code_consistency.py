@@ -18,6 +18,11 @@ import numpy as np
 import pandas as pd
 import pytest
 
+# 项目根：本文件在 scripts/tests/ 下，parents[1] 即 scripts/。
+# 历史缺陷：曾硬编码绝对路径指向另一份项目副本，该副本被删除后
+# 6 处断言一律 FileNotFoundError，与被测文档事实无关。改为动态取根。
+_REAL_ROOT = Path(__file__).resolve().parents[1]
+
 
 # ---------- 死代码必须被标注，而非静默留着 ----------
 
@@ -142,7 +147,7 @@ def test_no_release_up_to_v0_2_23_has_040():
     故只检查 <= v0.2.23 的版本。将来若真出现 0.4.0，
     本测试仍通过，而文档表述需按新版本另行更新。
     """
-    P = Path(r"D:\办公文件\期权观测系统3.1\期权观测系统3.1\project\scripts")
+    P = _REAL_ROOT
     rel = P / "releases"
     if not rel.exists():
         pytest.skip("releases 目录不可用")
@@ -210,7 +215,7 @@ def test_v2_unimplemented_is_code_fact(script_loader):
 
 def test_changelog_v2_section_marked_unimplemented():
     """文档判据结构化：定位到 v0.3.4→v0.3.5 那一节再断言，不全文搜。"""
-    P = Path(r"D:\办公文件\期权观测系统3.1\期权观测系统3.1\project\scripts")
+    P = _REAL_ROOT
     txt = (P / "CHANGELOG.md").read_text(encoding="utf-8")
     sec = _changelog_section(txt, "v0.3.4 → v0.3.5")
     assert sec, "未定位到 v0.3.4 → v0.3.5 小节"
@@ -220,7 +225,7 @@ def test_changelog_v2_section_marked_unimplemented():
 
 def test_changelog_timeline_section_structured():
     """时间线判据：定位到时间线小节，且必须区分首条与可信。"""
-    P = Path(r"D:\办公文件\期权观测系统3.1\期权观测系统3.1\project\scripts")
+    P = _REAL_ROOT
     txt = (P / "CHANGELOG.md").read_text(encoding="utf-8")
     sec = _changelog_section(txt, "两条验证路径的时间线")
     assert sec, "未定位到时间线小节"
@@ -235,7 +240,7 @@ def test_timeline_marks_single_day_not_baseline():
     用户指出：前5天0条是数学必然，有效样本只有1天，
     且9条里6条是顺势类（行情状态产物），不能当稳定频率。
     """
-    P = Path(r"D:\办公文件\期权观测系统3.1\期权观测系统3.1\project\scripts")
+    P = _REAL_ROOT
     txt = (P / "CHANGELOG.md").read_text(encoding="utf-8")
     sec = _changelog_section(txt, "两条验证路径的时间线")
     assert "单日实测值，非均值、非基准" in sec
@@ -246,7 +251,7 @@ def test_timeline_marks_single_day_not_baseline():
 
 def test_timeline_declares_scope_incomparable():
     """必须声明 07 六类合计 vs 05b 四类各自，且进度不可互推。"""
-    P = Path(r"D:\办公文件\期权观测系统3.1\期权观测系统3.1\project\scripts")
+    P = _REAL_ROOT
     txt = (P / "CHANGELOG.md").read_text(encoding="utf-8")
     sec = _changelog_section(txt, "两条验证路径的时间线")
     assert "六类" in sec and "四类" in sec
@@ -261,7 +266,7 @@ def test_releases_contain_no_tests():
     这是结构性保证：copytree 的源头版本目录本身不含 tests。
     若将来 releases 开始带测试，本测试会失败并提示需重新评估发布策略。
     """
-    P = Path(r"D:\办公文件\期权观测系统3.1\期权观测系统3.1\project\scripts")
+    P = _REAL_ROOT
     rel = P / "releases"
     if not rel.exists():
         pytest.skip("releases 目录不可用")

@@ -105,6 +105,11 @@ def main() -> int:
 
     env = os.environ.copy()
     env["OPTION_PROJECT_ROOT"] = str(PROJECT_ROOT)
+    # 2026-12-24 报告迁移：验证会跑新版 06_report，其「最新日报.md」落盘改到「日报」文件夹。
+    # 用 env 把验证期的 latest/归档报告隔离到 verify_tmp，避免验证失败（不切换版本）时
+    # 坏报告已覆盖真实日报文件夹里的好报告。归档已由 --output-dir 隔离，这里再隔离 latest。
+    env["OPTION_LATEST_REPORTS_DIR"] = str(VERIFY_TMP / "latest")
+    env["OPTION_REPORTS_DIR"] = str(VERIFY_TMP)
     env["PYTHONIOENCODING"] = "utf-8"
     env["PYTHONUTF8"] = "1"
 
