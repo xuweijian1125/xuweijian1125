@@ -1,0 +1,742 @@
+# -*- coding: utf-8 -*-
+"""06c_betting_card.py
+
+职责：生成「期权押注解读卡」HTML（单文件、自带样式），落到日报目录。
+
+由来：原为工作区原型 `工作区/原型_风险态度解读卡.py`，一键运行看不到它
+（不在 code/ ⇒ 不进 releases/<版本>/code/），故 20261223 那张卡此后不再刷新。
+本脚本把原型正式化并入日链（批5，2026-12-25）。
+
+★正式化只改工程性缺陷，渲染口径与参数一律沿用原型，不做任何口径改动：
+  1. 项目根改 OPTION_PROJECT_ROOT 优先——原型用 `__file__.parents[1]`，
+     进 releases/<版本>/code/ 后会解析成版本目录（无 data/），与
+     「06r --output-dir 沙箱写穿真实日报」同源的一类路径坑；
+  2. 输出改日报目录（阅读类交付产物一律放「日报」，工作区被 gitignore）；
+  3. 全链 fail-soft——缺依赖不再 SystemExit。run_all.run_one_date 见
+     returncode != 0 会 break 整条链，日报都出不来，故任何异常只打印
+     [跳过] 并 return 0；
+  4. 接 --date（run_all 对每个脚本都传，不接就 argparse 报错断链）；
+  5. 脚注里写死的样本天数与行业指数只数改为动态实测值——原型写死
+     「33 个交易日」「14 只行业指数」，数据刷新后即为事实漂移。
+
+口径（沿用原型，逐字未改）：
+- 组主＝有期权映射的宽基指数基金；成员＝行业指数基金。
+- 归组依据＝实测成分股重叠覆盖率：行业指数成分股中有多少比例落在该宽基
+  指数成分股内。达到门槛的行业基金挂入对应宽基组；覆盖率最高者标「主关联」，
+  其余标「次关联」。宽基彼此的重叠不是分组依据（仅在脚注说明）。
+- 下跌恐慌押注 = 近月虚值认沽隐含波动率（市场为下跌保护付的价）→ 绿色系
+- 上涨押注     = 近月虚值认购隐含波动率（市场为上涨敞口付的价）→ 红色系
+- 三态箭头：变贵=↑、变便宜=↓、|相对变化|<=死区=不上不下（无箭头、白字）
+- 现货现价与份额变化：涨=红+↑、跌=绿+↓、平=白+无箭头（A股红涨绿跌）
+- 显示层不使用英文缩写，指标名一律中文；标的名称沿用数据源原文
+
+合规边界（与 06/06b/06r 同族红线）：
+- 只呈现风险定价痕迹，回答「市场为哪些风险付了多少钱、比昨日贵还是便宜」；
+- **不回答涨跌方向、不含买卖建议、不做价格预测**；
+- 不含任何因果检验编号／样本需求／效应值口径（该能力线已整体移除）。
+
+★命名 06c_ 会被 run_all.discover_scripts 的 glob "[0-9][0-9]*_*.py"
+  自动纳入日链，排在 06b 之后、06r 之前；此时 03 已写完 features_history。
+  刻意**不进** run_backfill.SCRIPT_ORDER：补跑是回放历史日期，而本卡的价值
+  在「今日 vs 昨日」的对照读数，回放无意义，且该清单被
+  tests/test_backfill.py、test_mechanism_integration.py（len==10）、
+  test_p3_data_chain.py（06 家族恰三项）三处锁死，加进去即三处误报。
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import warnings
+from pathlib import Path
+from typing import List, Optional, Tuple
+
+import pandas as pd
+
+SCRIPT_VERSION = "0.1.0"
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from common.paths import get_latest_reports_dir, get_reports_dir  # noqa: E402
+
+warnings.filterwarnings("ignore")
+
+# 项目根：env 优先（run_active.py 会设 OPTION_PROJECT_ROOT=scripts/），
+# 无 env 时按 __file__ 推导。切勿只用 __file__——发布副本会指错根。
+_ROOT_ENV = os.environ.get("OPTION_PROJECT_ROOT", "").strip()
+PROJECT_ROOT = Path(_ROOT_ENV) if _ROOT_ENV else SCRIPT_DIR.parent
+
+# ---- 可调参数（沿用原型原值，未做任何调整）----
+DEAD_ZONE = 0.01      # 「不上不下」死区：相对变化 <=1% 视为持平
+SHARE_DEAD = 0.005    # 份额死区：0.5%
+MIN_COV = 0.05        # 归组门槛：行业成分被该宽基覆盖 >=5% 才列入该组
+
+# ---- 数据文件 ----
+FEATURES_REL = ("data", "features", "features_history.parquet")
+# 实测重叠数据：数据资产归一口径下正址在 data/index_weights/；
+# 保留工作区旧址兜底，迁移前后都能跑（旧址被 .gitignore 排除，属草稿区）。
+OVERLAP_CANDIDATES: List[Tuple[str, ...]] = [
+    ("data", "index_weights", "宽基行业重叠_实测.json"),
+    ("工作区", "宽基行业重叠_实测.json"),
+]
+META_JSON = PROJECT_ROOT / "data" / "index_weights" / "industry" / "_fetch_meta.json"
+
+OUT_NAME_TPL = "期权押注解读卡_{date}.html"
+
+# 宽基指数基金 → 指数代码（成分股数据在场，可实测重叠）
+BROAD_INDEX = {
+    "510050": "000016",   # 上证50指数基金   → 上证50指数
+    "510300": "000300",   # 沪深300指数基金  → 沪深300指数
+    "510500": "000905",   # 中证500指数基金  → 中证500指数
+    "588000": "000688",   # 科创50指数基金   → 科创50指数
+    "159915": "399006",   # 创业板指数基金   → 创业板指数
+    "159901": "399330",   # 深证100指数基金  → 深证100指数（国证体系）
+}
+
+# 宽基指数代码 → 中文指数名（权威名称，非猜测）
+BROAD_INDEX_NAME = {
+    "000016": "上证50指数",
+    "000300": "沪深300指数",
+    "000905": "中证500指数",
+    "000688": "科创50指数",
+    "399006": "创业板指数",
+    "399330": "深证100指数",
+}
+
+# ============ MODULE_INFO（update_map.py 读取，勿删）============
+MODULE_INFO = {
+    "name": "06c_betting_card.py",
+    "version": SCRIPT_VERSION,
+    "inputs": [
+        "data/features/features_history.parquet（03 产出，标的级日度）",
+        "data/index_weights/宽基行业重叠_实测.json（实测成分股重叠覆盖率）",
+        "data/index_weights/industry/_fetch_meta.json（行业指数权威中文名）",
+    ],
+    "outputs": [
+        "日报/期权观测系统/最新/期权押注解读卡_{date}.html（阅读件，每次覆盖）",
+        "日报/期权观测系统/归档/期权押注解读卡_{date}.html（按日留存）",
+    ],
+    "key_functions": [
+        "run", "_resolve_overlap_json", "load_pair", "load_overlap",
+        "load_index_names", "idx_label", "tri_state", "price_state",
+        "build_groups", "cell_bet", "cell_px", "render",
+        "_other_info", "_cls", "_footnote",
+    ],
+    "preserved_features": [
+        "只呈现风险定价痕迹，不含方向判断/买卖建议/价格预测",
+        "组主＝有期权映射的宽基指数基金、成员＝行业指数基金，按实测覆盖率归组",
+        "下跌恐慌押注＝近月虚值认沽 IV（绿系）、上涨押注＝近月虚值认购 IV（红系）",
+        "三态箭头（变贵↑/变便宜↓/死区内白字无箭头），现货与份额 A股红涨绿跌",
+        "缺数据一律显示破折号，绝不用 0 占位",
+        "全链 fail-soft：缺依赖只打印[跳过]并 return 0，不中断日链",
+        "脚注披露分组口径、数据来源与缺口、各组规模、宽基互相关说明、不适用声明",
+    ],
+    "known_pitfalls": [
+        "严禁加入方向/看多/看空/崩溃价/安全垫/买卖/抄底等含投资建议语义的词",
+        "严禁重新引入因果检验编号、样本需求、效应值口径（能力线已整体移除）",
+        "项目根必须 env 优先：__file__.parents[1] 在 releases/<版本>/code/ 下指错根",
+        "必须吃下 --date：run_all 对每个脚本都传，不接则 argparse 报错断整条链",
+        "异常必须 return 0：run_one_date 见非零退出即 break，日报都出不来",
+        "--output-dir 指定时只写该目录，不得同时写日报目录（验证隔离，防写穿）",
+        "v0.1.0(批5): 由工作区原型正式化；脚注样本天数与行业指数只数改为动态实测，"
+        "原写死的「33 个交易日」「14 只行业指数」在数据刷新后即为事实漂移",
+        "刻意不进 run_backfill.SCRIPT_ORDER：三处测试锁死该清单（10 项/06 家族三项）",
+    ],
+}
+
+
+class CardSkip(Exception):
+    """依赖不满足时抛出，由 run() 捕获转为 fail-soft 跳过（return 0）。"""
+
+
+# ---------------------------------------------------------------- 取数
+
+def _resolve_overlap_json() -> Path:
+    """按候选顺序探测实测重叠数据文件，都不在则抛 CardSkip。"""
+    for rel in OVERLAP_CANDIDATES:
+        p = PROJECT_ROOT.joinpath(*rel)
+        if p.exists():
+            return p
+    raise CardSkip(
+        "缺少实测重叠数据文件，已探测："
+        + "；".join(str(PROJECT_ROOT.joinpath(*r)) for r in OVERLAP_CANDIDATES))
+
+
+def load_pair(data_date: Optional[str] = None):
+    """读历史特征表，返回（当日数据、前一日数据、当日日期、前一日日期、总天数）。
+
+    data_date 为空时取最新两日（原型行为）；指定时以该日为当日、其前一
+    交易日为对照日，该日不在表中则抛 CardSkip（由 run 转跳过，不伪造数据）。
+    """
+    hist = PROJECT_ROOT.joinpath(*FEATURES_REL)
+    if not hist.exists():
+        raise CardSkip(f"缺少历史特征表：{hist}")
+    h = pd.read_parquet(hist)
+    if h.empty:
+        raise CardSkip("历史特征表为空")
+    h["date"] = h["date"].astype(str)
+    ds = sorted(h["date"].unique())
+    if len(ds) < 2:
+        raise CardSkip(f"历史不足 2 个交易日（实得 {len(ds)}），无法计算变化")
+    if data_date:
+        if data_date not in ds:
+            raise CardSkip(
+                f"指定数据日 {data_date} 不在历史特征表中（表内最新 {ds[-1]}）")
+        i = ds.index(data_date)
+        if i == 0:
+            raise CardSkip(f"指定数据日 {data_date} 是表内首日，无前一日可对照")
+        cur_d, prev_d = ds[i], ds[i - 1]
+    else:
+        cur_d, prev_d = ds[-1], ds[-2]
+    return (h[h.date == cur_d].set_index("code"),
+            h[h.date == prev_d].set_index("code"),
+            cur_d, prev_d, len(ds))
+
+
+def load_overlap() -> dict:
+    """读实测重叠数据文件（由工作区 _tmp_build_overlap3.py 产出）。"""
+    p = _resolve_overlap_json()
+    try:
+        return json.loads(p.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError) as e:
+        raise CardSkip(f"实测重叠数据文件读取失败（{type(e).__name__}）: {p}")
+
+
+def load_index_names() -> dict:
+    """读行业指数代码 → 中文指数名（来自抓取元数据，权威字段，不凭记忆填）。"""
+    out = dict(BROAD_INDEX_NAME)
+    if not META_JSON.exists():
+        return out
+    try:
+        meta = json.loads(META_JSON.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError):
+        return out
+    for _etf, info in meta.items():
+        code = str(info.get("idx_code") or "").strip()
+        name = str(info.get("idx_name") or "").strip()
+        if code and name:
+            out[code] = name
+    return out
+
+
+def idx_label(code: str, names: dict) -> str:
+    """指数显示标签：中文名＋代码（代码保留为可核验标识）。"""
+    nm = names.get(code)
+    return f"{nm}（{code}）" if nm else f"指数 {code}"
+
+
+# ---------------------------------------------------------------- 三态
+
+def tri_state(cur, prev, dead=DEAD_ZONE):
+    """返回（显示文本、状态），状态取值：升、降、平、无数据。
+
+    语义：**变贵／上涨＝升、变便宜／下跌＝降、不上不下＝平**。
+    """
+    if cur is None or prev is None:
+        return "—", "na"
+    try:
+        c, p = float(cur), float(prev)
+    except (TypeError, ValueError):
+        return "—", "na"
+    if pd.isna(c) or pd.isna(p):
+        return "—", "na"
+    if p == 0:
+        return f"{c:.4f}", "flat"
+    rel = (c - p) / abs(p)
+    if rel > dead:
+        return f"{c:.4f}", "up"
+    if rel < -dead:
+        return f"{c:.4f}", "down"
+    return f"{c:.4f}", "flat"
+
+
+def price_state(chg):
+    """现货现价三态：涨＝升（红）、跌＝降（绿）、平＝平（白）。"""
+    if chg is None:
+        return "—", "na"
+    try:
+        v = float(chg)
+    except (TypeError, ValueError):
+        return "—", "na"
+    if pd.isna(v):
+        return "—", "na"
+    if v > 0:
+        return f"{v:+.2f}%", "up"
+    if v < 0:
+        return f"{v:+.2f}%", "down"
+    return f"{v:+.2f}%", "flat"
+
+
+ARROW = {"up": "↑", "down": "↓", "flat": "", "na": ""}
+
+
+# ---------------------------------------------------------------- 分组
+
+def build_groups(cur, ov_payload, idx_names):
+    """以有期权映射的宽基指数基金为组主，行业基金按实测覆盖率挂入（可多组）。
+
+    归组规则：
+    - 行业基金与该宽基的实测覆盖率（行业成分被宽基覆盖的比例）达到门槛才列入该组；
+    - 组内按覆盖率降序排列；
+    - 覆盖率最高的宽基标为「主关联」，其余标为「次关联」；
+    - 与所有宽基覆盖率均低于门槛的标的进「无实测重叠依据」组。
+
+    返回：[(组代码, {组名, 依据, 成员列表:[(代码, 依据文本, 覆盖率, 是否主关联)]})]
+    """
+    overlap = ov_payload.get("overlap", {})
+    ind_etf_idx = ov_payload.get("ind_etf_idx", {})
+    broad_etf_idx = ov_payload.get("broad_etf_idx", {})
+    broad_n = ov_payload.get("broad_cons_n", {})
+    ind_n = ov_payload.get("industry_cons_n", {})
+    cn_partial = " ".join(ov_payload.get("cn_partial", []))
+
+    all_codes = list(cur.index)
+    has_opt = {c for c in all_codes if int(cur.loc[c].get("has_option") or 0) == 1}
+
+    # 组主：有期权映射的宽基指数基金（按固定顺序稳定排列）
+    groups = {}
+    for etf in BROAD_INDEX:
+        if etf not in has_opt or etf not in cur.index:
+            continue
+        n = broad_n.get(etf, 0)
+        idx = broad_etf_idx.get(etf, BROAD_INDEX.get(etf, "?"))
+        note = "（★成分为接口分页上限，非全量）" if idx == "399330" and 0 < n < 100 else ""
+        groups[etf] = {
+            "name": str(cur.loc[etf].get("name") or etf),
+            "basis": f"组主指数 {idx_label(idx, idx_names)}，实测成分 {n} 只{note}",
+            "members": [],
+        }
+
+    assigned = set(groups.keys())
+    orphans = []
+    for code in all_codes:
+        if code in assigned:
+            continue
+        row = overlap.get(code) or {}
+        cand = sorted(
+            [(b, v.get("cov_of_industry", 0)) for b, v in row.items()
+             if b in groups and v.get("cov_of_industry", 0) >= MIN_COV],
+            key=lambda kv: kv[1], reverse=True)
+        if not cand:
+            orphans.append(code)
+            continue
+        n = ind_n.get(code, 0)
+        idx = ind_etf_idx.get(code, "?")
+        partial = "（★成分为接口分页上限，覆盖率为下界）" if code in cn_partial else ""
+        for rank, (b, cov) in enumerate(cand):
+            is_main = (rank == 0)
+            basis = (f"实测：跟踪 {idx_label(idx, idx_names)}，成分 {n} 只{partial}；"
+                     f"其中 <b>{cov:.1%}</b> 落在本组指数成分内")
+            groups[b]["members"].append((code, basis, cov, is_main))
+
+    # 组内成员按覆盖率降序
+    for g in groups.values():
+        g["members"].sort(key=lambda m: m[2], reverse=True)
+        if g["members"]:
+            top = g["members"][0]
+            nm = str(cur.loc[top[0]].get("name") or top[0]) if top[0] in cur.index else top[0]
+            g["basis"] += (f"；挂 {len(g['members'])} 只行业基金，"
+                           f"最高重叠 {nm} {top[2]:.1%}")
+        else:
+            g["basis"] += f"；暂无行业基金达到 {MIN_COV:.0%} 重叠门槛"
+
+    out = [(c, g) for c, g in groups.items()]
+    if orphans:
+        out.append(("__other__", {
+            "name": "无实测重叠依据 / 指数基准 / 非权益",
+            "basis": f"以下标的无行业指数成分数据，或与任何宽基组主重叠均低于 "
+                     f"{MIN_COV:.0%}，未归入分组",
+            "members": [(c, "无实测成分重叠依据", 0.0, False) for c in orphans],
+        }))
+    return out
+
+
+# ---------------------------------------------------------------- 渲染
+
+CSS = """
+body{background:#0e1116;color:#d5dae2;font-family:"Microsoft YaHei",Segoe UI,sans-serif;
+     margin:0;padding:24px;font-size:14px;line-height:1.6}
+h1{font-size:20px;margin:0 0 4px}
+.meta{color:#8a93a3;font-size:12px;margin-bottom:18px}
+.meta b{color:#b6bfcc;font-weight:600}
+.group{background:#151a22;border:1px solid #232b38;border-radius:8px;
+       margin-bottom:16px;overflow:hidden}
+.ghead{padding:10px 14px;background:#1b222d;border-bottom:1px solid #232b38}
+.ghead .gt{font-size:15px;font-weight:600;color:#e8edf5}
+.ghead .gb{font-size:11.5px;color:#7f8899;margin-top:3px}
+table{width:100%;border-collapse:collapse}
+th{text-align:left;font-size:11.5px;color:#8a93a3;font-weight:500;
+   padding:7px 12px;border-bottom:1px solid #212936;white-space:nowrap}
+td{padding:9px 12px;border-bottom:1px solid #1b222d;vertical-align:top}
+tr:last-child td{border-bottom:none}
+tr.owner{background:#171d27}
+tr.member td:first-child{padding-left:26px}
+.nm{color:#e8edf5;font-weight:600;white-space:nowrap}
+.cd{color:#6f7889;font-size:11.5px;margin-left:5px}
+.num{font-variant-numeric:tabular-nums;white-space:nowrap;font-size:13.5px}
+/* 押注：认沽＝绿系、认购＝红系；持平一律白字优先 */
+.put-up{color:#2ec27e}.put-down{color:#5fd6a0}
+.call-up{color:#ff5d5d}.call-down{color:#ff9a9a}
+.flat{color:#ffffff}
+.na{color:#4d5666}
+/* 现货价／份额：A股红涨绿跌 */
+.px-up{color:#ff5d5d}.px-down{color:#2ec27e}.px-flat{color:#ffffff}
+.ar{font-size:12px;margin-left:2px}
+.sub{color:#6f7889;font-size:11.5px}
+.basis{color:#6f7889;font-size:11px;line-height:1.5;margin-top:2px}
+.tag{display:inline-block;padding:1px 7px;border-radius:9px;font-size:11px;
+     border:1px solid #2c3648;color:#9aa4b5;background:#171d27}
+.tag-main{border-color:#3a5f8a;color:#8ab4ff;background:#16233a;margin-right:5px}
+.tag-sec{border-color:#4a4230;color:#d8b46a;background:#2a2418;margin-right:5px}
+.warn{color:#e0a83c}
+details{margin-top:6px}
+summary{cursor:pointer;color:#7f8899;font-size:11.5px;outline:none}
+summary:hover{color:#b6bfcc}
+.dtl{font-size:12px;color:#9aa4b5;padding:7px 0 2px;line-height:1.85}
+.dtl span{margin-right:16px;white-space:nowrap}
+.dtl b{color:#c3ccd9;font-weight:600}
+.legend{background:#151a22;border:1px solid #232b38;border-radius:8px;
+        padding:12px 14px;margin-bottom:18px;font-size:12px;color:#8a93a3}
+.legend b{color:#b6bfcc}
+.legend .k{display:inline-block;margin-right:20px;white-space:nowrap}
+.foot{color:#6f7889;font-size:11.5px;margin-top:20px;border-top:1px solid #212936;
+      padding-top:12px;line-height:1.9}
+"""
+
+
+def cell_bet(cur_v, prev_v, side):
+    """押注单元格：数字 + 三态箭头 + 颜色。side 取值「认沽」或「认购」样式前缀。"""
+    txt, st = tri_state(cur_v, prev_v)
+    if st == "na":
+        return f'<td class="num na">{txt}</td>'
+    cls = "flat" if st == "flat" else f"{side}-{st}"
+    return (f'<td class="num {cls}">{txt}'
+            f'<span class="ar">{ARROW[st]}</span></td>')
+
+
+def cell_px(v, st, fmt):
+    """现货现价／份额单元格：数字 + 涨跌箭头 + 红绿白配色。"""
+    if st == "na":
+        return f'<td class="num na">{v}</td>'
+    cls = {"up": "px-up", "down": "px-down", "flat": "px-flat"}[st]
+    return (f'<td class="num {cls}">{fmt(v)}'
+            f'<span class="ar">{ARROW[st]}</span></td>')
+
+
+def render(cur, prev, date, prev_date, ov_payload, idx_names, n_days):
+    """拼装整页网页内容。n_days＝历史特征表实测交易日数（脚注用，不写死）。"""
+    L = []
+    L.append("<!DOCTYPE html><html lang=zh-CN><head><meta charset=utf-8>")
+    L.append(f"<title>期权押注解读卡 {date}</title><style>{CSS}</style></head><body>")
+    L.append(f"<h1>期权押注解读卡 · {date}</h1>")
+    L.append(f'<div class="meta">数据日 <b>{date}</b>（对照前一日 <b>{prev_date}</b>）'
+             f' ｜ 标的 <b>{len(cur)}</b> 只 ｜ 有自身期权 <b>{int((cur.has_option == 1).sum())}</b> 只'
+             f' ｜ 分组依据 <b>实测成分股重叠覆盖率</b>'
+             f' ｜ 仅呈现定价痕迹，不含方向判断与买卖建议</div>')
+
+    # 读法图例
+    L.append('<div class="legend">')
+    L.append('<b>读法</b>')
+    L.append('<span class="k"><span class="put-up">■</span> 下跌恐慌押注'
+             '（近月虚值认沽隐含波动率）＝市场为下跌保护付的价</span>')
+    L.append('<span class="k"><span class="call-up">■</span> 上涨押注'
+             '（近月虚值认购隐含波动率）＝市场为上涨敞口付的价</span>')
+    L.append('<span class="k"><span class="ar">↑</span> 变贵 '
+             '<span class="ar">↓</span> 变便宜 '
+             '<span class="flat">白字无箭头</span> 不上不下'
+             f'（相对变化 ≤{DEAD_ZONE:.0%}）</span>')
+    L.append('<span class="k">现货现价 / 份额：<span class="px-up">红↑涨</span> '
+             '<span class="px-down">绿↓跌</span> <span class="px-flat">白＝平</span>'
+             '（A股红涨绿跌）</span>')
+    L.append('<span class="k">分组：组主＝有期权映射的宽基指数基金，'
+             '成员＝行业指数基金，按实测成分股重叠覆盖率归入</span>')
+    L.append('</div>')
+
+    groups = build_groups(cur, ov_payload, idx_names)
+
+    for gcode, g in groups:
+        owner = None if gcode == "__other__" else gcode
+        L.append('<div class="group">')
+        L.append(f'<div class="ghead"><div class="gt">{g["name"]}'
+                 + (f'<span class="cd">{gcode}</span>' if owner else "")
+                 + f'<span class="cd">（组内 {len(g["members"]) + (1 if owner else 0)} 只）</span></div>')
+        if g.get("basis"):
+            L.append(f'<div class="gb">{g["basis"]}</div>')
+        L.append('</div>')
+
+        L.append('<table><thead><tr>'
+                 '<th>标的</th>'
+                 '<th>下跌恐慌押注<br><span class="sub">近月虚值认沽隐含波动率</span></th>'
+                 '<th>上涨押注<br><span class="sub">近月虚值认购隐含波动率</span></th>'
+                 '<th>现货现价</th>'
+                 '<th>份额变化</th>'
+                 '<th>其它信息（按价值后排）</th>'
+                 '</tr></thead><tbody>')
+
+        rows = ([owner] if owner else []) + [m[0] for m in g["members"]]
+        mbasis = {m[0]: (m[1], m[3]) for m in g["members"]}
+        for code in rows:
+            if code not in cur.index:
+                continue
+            r = cur.loc[code]
+            p = prev.loc[code] if code in prev.index else None
+
+            def gv(f):
+                """取当日字段值。"""
+                return r.get(f)
+
+            def pv(f):
+                """取前一日字段值（无前一日数据时返回空）。"""
+                return p.get(f) if p is not None else None
+
+            is_owner = (code == owner)
+            nm = str(r.get("name") or code)
+            has_opt = int(r.get("has_option") or 0) == 1
+
+            close = gv("close")
+            chg_txt, chg_st = price_state(gv("chg"))
+            sh_txt, sh_st = tri_state(gv("share"), pv("share"), SHARE_DEAD)
+
+            L.append(f'<tr class="{"owner" if is_owner else "member"}">')
+            badge = ('<span class="tag">有自身期权</span>' if has_opt
+                     else '<span class="tag">无自身期权·看组主</span>')
+            bs = ""
+            if code in mbasis:
+                btxt, is_main = mbasis[code]
+                rel = ('<span class="tag tag-main">主关联</span>' if is_main
+                       else '<span class="tag tag-sec">次关联</span>')
+                bs = f'<div class="basis">{rel} {btxt}</div>'
+            L.append(f'<td><span class="nm">{nm}</span>'
+                     f'<span class="cd">{code}</span><br>{badge}{bs}</td>')
+
+            if has_opt:
+                L.append(cell_bet(gv("near_otm_put_iv"), pv("near_otm_put_iv"), "put"))
+                L.append(cell_bet(gv("near_otm_call_iv"), pv("near_otm_call_iv"), "call"))
+            else:
+                L.append('<td class="num na">—</td><td class="num na">—</td>')
+
+            # 现价单元格：数字用收盘价，箭头与颜色用涨跌幅
+            if close is None or pd.isna(close):
+                L.append('<td class="num na">—</td>')
+            else:
+                L.append(cell_px(f"{float(close):.3f}", chg_st,
+                                 lambda v: f'{v} <span class="sub">{chg_txt}</span>'))
+
+            # 份额单元格：数字用当日份额，副文本用份额增减
+            sh_cur = gv("share")
+            if sh_cur is None or pd.isna(sh_cur):
+                L.append('<td class="num na">—</td>')
+            else:
+                delta = ""
+                try:
+                    if pv("share") is not None and not pd.isna(pv("share")):
+                        delta = f"{float(sh_cur) - float(pv('share')):+.2f}亿份"
+                except (TypeError, ValueError):
+                    delta = ""
+                L.append(cell_px(f"{float(sh_cur):.2f}亿", sh_st,
+                                 lambda v, d=delta: f'{v} <span class="sub">{d}</span>'))
+
+            L.append("<td>" + _other_info(r, p, has_opt) + "</td>")
+            L.append("</tr>")
+
+        L.append("</tbody></table></div>")
+
+    L.append(_footnote(ov_payload, groups, idx_names, n_days))
+    L.append("</body></html>")
+    return "\n".join(L)
+
+
+def _other_info(r, p, has_opt):
+    """其它信息按价值依次后排（折叠，不铺开）。指标名一律中文。"""
+    def n(v, f="{:.4f}", na="—"):
+        """数值格式化：空值或异常统一显示破折号。"""
+        try:
+            if v is None or pd.isna(v):
+                return na
+            return f.format(float(v))
+        except (TypeError, ValueError):
+            return na
+
+    parts = []
+    # 价值序：①偏度（尾部焦虑）②认沽认购比（方向押注）③伽马敞口／墙位（结构脆弱）
+    #         ④隐含波动率水平与隐含已实现之比（波动率温度）⑤期限结构（时间压力）⑥流动性
+    if has_opt:
+        sk = r.get("near_skew")
+        sk_p = p.get("near_skew") if p is not None else None
+        sk_t, sk_s = tri_state(sk, sk_p)
+        parts.append(f'<span>近月偏度 <b class="{_cls(sk_s)}">{sk_t}{ARROW[sk_s]}</b></span>')
+
+        for lbl, f in (("持仓认沽认购比", "near_pcr"), ("成交认沽认购比", "near_pcr_vol")):
+            v, vv = r.get(f), (p.get(f) if p is not None else None)
+            t, s = tri_state(v, vv)
+            parts.append(f'<span>{lbl} <b class="{_cls(s)}">{t}{ARROW[s]}</b></span>')
+
+        gex = r.get("near_gex")
+        gex_txt = n(gex, "{:.2e}")
+        flag = ""
+        try:
+            if gex is not None and not pd.isna(gex) and abs(float(gex)) < 1e-6:
+                gex_txt = "异常（数值下溢）"
+                flag = ' <span class="warn">⚠</span>'
+        except (TypeError, ValueError):
+            pass
+        parts.append(f'<span>近月做市商伽马敞口 <b>{gex_txt}</b>{flag}</span>')
+
+        ws = r.get("near_wall_state")
+        if ws is not None and not pd.isna(ws):
+            parts.append(f'<span>墙位状态 <b>{ws}</b>'
+                         f'（下沿 {r.get("near_put_wall")}／上沿 {r.get("near_call_wall")}，'
+                         f'距下沿 {n(r.get("dist_put_pct"), "{:+.2f}%")}／'
+                         f'距上沿 {n(r.get("dist_call_pct"), "{:+.2f}%")}）</span>')
+
+        parts.append(f'<span>近月平值隐含波动率 <b>{n(r.get("near_atm_iv"), "{:.2%}")}</b>'
+                     f'（隐含与已实现波动率之比 {n(r.get("iv_hv_ratio"), "{:.2f}")}）</span>')
+        parts.append(f'<span>期限结构斜率 <b>{n(r.get("term_slope_iv"), "{:+.4f}")}</b>'
+                     f'（近月减远月）</span>')
+        dp = r.get("divergence_pattern")
+        if dp is not None and not pd.isna(dp) and str(dp).strip():
+            parts.append(f'<span>近远月背离形态 <b>{dp}</b>（未验证）</span>')
+    else:
+        parts.append('<span class="sub">无自身期权：以上押注列不适用，'
+                     '本行仅显示现货与份额；期权侧请看组主</span>')
+
+    # 全标的通用：资金与成交
+    parts.append(f'<span>量比 <b>{n(r.get("volratio"), "{:.2f}")}</b>'
+                 f'｜成交额 <b>{n(r.get("amount"), "{:,.0f}")}</b> 万元</span>')
+    return ('<details><summary>展开 ' + str(len(parts)) + ' 项</summary>'
+            '<div class="dtl">' + "".join(parts) + '</div></details>')
+
+
+def _cls(st):
+    """折叠区内数值的配色：一律白字（持平语义），无数据用灰色。"""
+    return {"up": "flat", "down": "flat", "flat": "flat", "na": "na"}[st]
+
+
+def _footnote(ov_payload, groups, idx_names, n_days):
+    """页脚：分组口径、数据来源与缺口、各组规模、宽基互相关说明、不适用声明。
+
+    样本天数与行业基金只数一律取实测值，不写死（原型写死致数据刷新后事实漂移）。
+    """
+    ind_n = ov_payload.get("industry_cons_n", {})
+    n_ind = len(ov_payload.get("ind_etf_idx", {})) or len(ind_n)
+    ov_date = str(ov_payload.get("date") or "").strip()
+
+    L = ['<div class="foot">']
+    L.append("<b>分组口径</b><br>")
+    L.append("1. <b>组主＝有期权映射的宽基指数基金</b>，<b>成员＝行业指数基金</b>；"
+             "归组依据是<b>实测成分股重叠覆盖率</b>"
+             "（行业指数成分股中落在该宽基指数成分内的比例）。<br>")
+    L.append(f"2. 覆盖率 ≥{MIN_COV:.0%} 即挂入该宽基组；同一只行业基金可同时挂入多个组，"
+             "覆盖率最高的组标「主关联」，其余标「次关联」。<br>")
+    L.append("3. <b>宽基彼此的重叠不是分组依据</b>，本卡只呈现"
+             "「宽基组主 ← 行业基金成员」一种关联关系。<br><br>")
+
+    L.append("<b>行业成分数据来源与缺口</b><br>")
+    L.append(f"参与归组的行业基金实测 <b>{n_ind}</b> 只，成分来源分三类："
+             "中证指数体系取自中证指数官网成分权重文件；"
+             "创业板指数取自本地人工维护的成分文件（100 只）；"
+             "深证100指数与国证生物医药指数取自国证指数成分查询接口。")
+    if ov_date:
+        L.append(f"<br>重叠数据实测日 <b>{ov_date}</b>。")
+    L.append("<br>")
+    for x in ov_payload.get("cn_partial", []):
+        L.append(f'<span class="warn">⚠ {x}（接口分页上限，覆盖率为下界口径，'
+                 f'真实覆盖率只会更高）</span><br>')
+    L.append("<br>")
+
+    L.append("<b>各组主成分规模（实测）</b><br>")
+    for etf, g in groups:
+        if etf == "__other__":
+            continue
+        n = ov_payload.get("broad_cons_n", {}).get(etf, 0)
+        idx = ov_payload.get("broad_etf_idx", {}).get(etf, "?")
+        L.append(f"&nbsp;&nbsp;{g['name']}（{etf}）→ {idx_label(idx, idx_names)}，"
+                 f"成分 {n} 只，挂 {len(g['members'])} 只行业基金<br>")
+    L.append("<br>")
+
+    L.append("<b>附注：宽基彼此的重叠</b><br>")
+    L.append("宽基与宽基之间同样存在成分重叠（例如上证50指数成分全部落在沪深300指数内、"
+             "创业板指数与中证500指数有交集），但这属于宽基之间的包含关系，"
+             "<b>不是本卡的分组依据</b>，故不在分组中展示。<br>")
+    L.append("<br>")
+
+    L.append("<b>不适用声明</b><br>")
+    L.append("本卡为<b>风险定价痕迹的读数</b>，回答「市场为哪些风险付了多少钱、"
+             "比昨日贵还是便宜」，<b>不回答涨跌方向、不构成买卖建议</b>。<br>")
+    L.append(f"历史特征表实测样本 <b>{n_days}</b> 个交易日，"
+             "<b>分位判据全线冷启动</b>（分位窗口阈值 60 日），"
+             "故本卡只用<b>绝对水平与日变化</b>，不用历史分位。<br>")
+    L.append("死区阈值（押注 "
+             f"{DEAD_ZONE:.0%}、份额 {SHARE_DEAD:.1%}）、颜色语义、"
+             f"归组门槛（{MIN_COV:.0%}）、价值排序均为<b>待用户确认的参数</b>，"
+             "本次正式化沿用原型原值未作调整。<br>")
+    L.append("</div>")
+    return "".join(L)
+
+
+# ---------------------------------------------------------------- 入口
+
+def run(data_date: Optional[str] = None, output_dir: Optional[str] = None) -> int:
+    """生成解读卡。任何异常只打印 [跳过] 并 return 0，绝不中断日链。
+
+    output_dir 指定时**只**写该目录（验证隔离，防写穿真实日报目录）。
+    """
+    try:
+        cur, prev, date, prev_date, n_days = load_pair(data_date)
+        ov_payload = load_overlap()
+        idx_names = load_index_names()
+        html = render(cur, prev, date, prev_date, ov_payload, idx_names, n_days)
+    except CardSkip as e:
+        print(f"[跳过] 期权押注解读卡未生成：{e}")
+        return 0
+    except Exception as e:                      # noqa: BLE001
+        print(f"[跳过] 期权押注解读卡生成失败（{type(e).__name__}）: {e}")
+        return 0
+
+    fname = OUT_NAME_TPL.format(date=date)
+    try:
+        if output_dir:
+            targets = [Path(output_dir) / fname]
+        else:
+            targets = [
+                get_latest_reports_dir(PROJECT_ROOT) / fname,
+                get_reports_dir(PROJECT_ROOT) / fname,
+            ]
+        for t in targets:
+            t.parent.mkdir(parents=True, exist_ok=True)
+            t.write_text(html, encoding="utf-8")
+            print(f"[OK] 期权押注解读卡 -> {t}")
+    except Exception as e:                      # noqa: BLE001
+        print(f"[跳过] 期权押注解读卡写盘失败（{type(e).__name__}）: {e}")
+        return 0
+
+    groups = build_groups(cur, ov_payload, idx_names)
+    for gcode, g in groups:
+        print(f"  组主 {gcode} {g['name']}: 成员 {len(g['members'])} 只 "
+              + "、".join(m[0] for m in g["members"]))
+    return 0
+
+
+def main() -> int:
+    """命令行入口：run_all 会对每个脚本传 --date，故必须接受该参数。"""
+    if hasattr(sys.stdout, "reconfigure"):
+        try:
+            sys.stdout.reconfigure(encoding="utf-8")
+        except Exception:                       # noqa: BLE001
+            pass
+    ap = argparse.ArgumentParser(description="生成期权押注解读卡 HTML")
+    ap.add_argument("--date", default=None,
+                    help="数据日 YYYYMMDD，默认取历史特征表最新日")
+    ap.add_argument("--output-dir", default=None,
+                    help="输出目录（验证隔离用）；指定时只写该目录")
+    a = ap.parse_args()
+    d = (a.date or "").strip() or None
+    return run(d, a.output_dir)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
