@@ -16,11 +16,6 @@ from datetime import datetime
 from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
-PROJECT_ROOT = SCRIPT_DIR.parent
-RELEASES_DIR = PROJECT_ROOT / "releases"
-CURRENT_FILE = RELEASES_DIR / "current.txt"
-WORKSPACE_DIR = PROJECT_ROOT / "工作区"
-SNAPSHOTS_DIR = PROJECT_ROOT / "snapshots"
 
 # 基线白名单不再写死（v0.3.48）。
 # 原 BUSINESS_SCRIPTS 只有 10 项，06c/06r/06b/04b/04c 全部漏检 ——
@@ -37,6 +32,19 @@ from auto_version import (  # noqa: E402
     is_business_script,
     load_module_info_static,
 )
+
+# 项目根不再用 SCRIPT_DIR.parent（2026-12-25 批次3）。
+# 本脚本产出的是**证据**（snapshots/baseline_LATEST.json 与 工作区/01_基线报告.md），
+# 从 releases/<版本>/code/ 运行时基线会落进版本副本：预检拿副本基线比副本代码，
+# 发布链在副本里自洽跑绿，而真实项目根的基线永不更新 —— 分叉那份永远不会被
+# 体检发现（双目录一致性只比 .py、不比 .json/.md）。
+from common.paths import get_project_root  # noqa: E402
+
+PROJECT_ROOT = get_project_root()
+RELEASES_DIR = PROJECT_ROOT / "releases"
+CURRENT_FILE = RELEASES_DIR / "current.txt"
+WORKSPACE_DIR = PROJECT_ROOT / "工作区"
+SNAPSHOTS_DIR = PROJECT_ROOT / "snapshots"
 
 
 def _discover_scripts(code_dir: Path) -> list[str]:

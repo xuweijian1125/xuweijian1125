@@ -356,9 +356,12 @@ def test_get_project_root_never_creates_dirs(paths_mod, tmp_path, monkeypatch):
 
 
 def test_tool_scripts_delegate_project_root():
-    """两个工具脚本必须委托统一口径，不得各自用 SCRIPT_DIR.parent 当项目根。"""
+    """产出文档／证据／基线／体检的工具脚本必须委托统一口径，不得各自用
+    SCRIPT_DIR.parent 当项目根（批次3 把 preflight/capture_baseline/run_checks/
+    postflight 一并收口——同源缺陷「只修一半」在本项目已发生两次）。"""
     pat_bad = re.compile(r"^PROJECT_ROOT\s*=\s*SCRIPT_DIR\.parent\s*$", re.M)
-    for name in ("update_map.py", "export_structure.py"):
+    for name in ("update_map.py", "export_structure.py", "preflight_check.py",
+                 "capture_baseline.py", "run_checks.py", "postflight_check.py"):
         src = _read_source(CODE_DIR / name)
         assert not pat_bad.search(src), f"{name} 又用 SCRIPT_DIR.parent 当项目根，从副本运行会写出第二份文档"
         assert "get_project_root" in src, f"{name} 未委托 common.paths.get_project_root"
@@ -399,8 +402,13 @@ def test_no_exec_probe_for_module_info_in_code_dir():
 
 
 def test_module_info_consumers_delegate_shared_parser():
-    """所有消费 MODULE_INFO 的校验/导出脚本必须委托同一个静态解析器。"""
+    """所有消费 MODULE_INFO 的校验/导出脚本必须委托同一个静态解析器。
+
+    批次3 补 postflight_check.py（扩围后它也要从 outputs 抽产物名）。
+    run_checks.py 刻意不在列：它只调子进程跑 verify_*.py，自己不解析
+    MODULE_INFO（grep load_module_info_static = 0）。
+    """
     for name in ("preflight_check.py", "capture_baseline.py",
-                 "export_structure.py", "update_map.py"):
+                 "export_structure.py", "update_map.py", "postflight_check.py"):
         src = _read_source(CODE_DIR / name)
         assert "load_module_info_static" in src, f"{name} 未委托 auto_version.load_module_info_static"

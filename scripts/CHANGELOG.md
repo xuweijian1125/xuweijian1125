@@ -5,6 +5,90 @@
 > 数据状态：短历史 34 个交易日（2026-11-09 起，最新 2026-12-24），6 标的；利率真实性 100%（34/34）；长历史观测层 IV 20150209→20261222（2883 交易日，asof 20261222）+ PCR 20150209→20261223（2884 交易日，asof 20261221/20261223 混合），均为冻结快照
 > 数据新鲜度由「下载两融.bat / 下载指数权重.bat / 09:30定时任务」负责；「一键运行.bat」只消费缓存出报告
 
+## 批次3：postflight 验证扩围到全部报告脚本（动态清单 + 产物非空硬判 + 隔离三变量）（2026-12-25）
+
+来源：批8-C 前置（v0.3.47）只解决了 06c 自身的 fail-soft——失败会落 `data/card_status.json` 状态账本并被体检第 9 项报警；但 **`postflight_check.py` 发布验证环节仍只跑 `06_report.py` 一个脚本**，06b/06c/06r 改坏了，发布验证照样报「通过 - 锚点齐全，建议替换」。用户「批次2。。。批N一起批准执行」。
+
+**本批不烧 current 版本号**（仍 v0.3.47）。四个改动文件全走「直接编辑 + `cp -p` 同步 `releases/v0.3.47/code/`」：`postflight_check.py`/`preflight_check.py`/`capture_baseline.py`/`run_checks.py` 均为无数字前缀的工具脚本；`tests/` 不在 releases 下直接改。
+
+### 一、为什么不能靠返回码判定：06c 的 `run()` 恒 `return 0`
+
+`06c_betting_card.py:807` 的 docstring 明写：非零退出会让 `run_one_date` break 整条日链、主日报都出不来 ⇒ **失败无法靠返回码传递**。所以扩围后的判定必须看三件事：产物在不在、够不够大、stdout 三态标记。这条前提已由守护测试 `test_card_run_always_returns_zero` 锁死（AST 断言 `run()` 内全部 `Return` 均为 `return 0`），将来若改为可非零退出，用例会失败提醒。
+
+### 二、三条设计纪律（每一条都是「默认值不得偏向通过」）
+
+| # | 纪律 | 反例后果 |
+|---|---|---|
+| ① | **覆盖清单动态**：`_report_scripts(baseline, code_dir)` ＝ 基线 `scripts` 键中名字以 `06` 开头 ∧ 副本真在场 | 写死链集合在本项目已踩坑 **5 次**；新增 `06d_xxx.py` 自动纳入。★基线里一个 06 都没有 ⇒ 报**失败**而非「无脚本可验，通过」 |
+| ② | **产物名单一真相源**：`_artifact_template(outputs)` 从各脚本 `MODULE_INFO.outputs` 抽取（剥全角/半角括号注释 → `PurePosixPath(...).name` → 要求含 `{date}` 的归档产物**恰好 1 种**去重） | ★抽不到就 `raise ValueError`。返回空串会让产物路径退化成目录本身、`exists()` 恒真 ＝ 把 fail-soft 请回来 |
+| ③ | **字节下限取自被验脚本自身**：`_source_min_bytes()` 用 AST 静态读脚本的 `MIN_HTML_BYTES`（**绝不 exec**），md 类无此常量则用模块级 `_MIN_MD_BYTES = 1024` | 四脚本实测均为 1024。守护测试用探针文件证明目标模块**未被执行**；带 BOM 与语法损坏的输入均不抛（回落默认值） |
+
+### 三、`_classify` 七态与两处**顺序敏感**判定
+
+```
+timeout / crash          ← 超时（_TIMEOUT_SEC=600，06b 调本机 Word/Pillow，COM 卡死须能超时）／返回码非零
+ok                       ← 产物在场且 ≥ 下限
+failed                   ← ★stdout 含 [失败]（必须先判，见下）
+skipped                  ← stdout 含 [跳过] 且产物不在场（设计内跳过，放行）
+empty / missing          ← 产物空壳（写了但字节不足）／产物缺失
+```
+`_TRI_PASS = {"ok", "skipped"}`，其余六态返回码 **2**。
+
+- ★**顺序 (a)**：06c 的 `size_check` 失败时产物**已写盘但字节不足**，若不先查 `[失败]` 会误判 `empty`，丢掉真因。
+- ★**顺序 (b)（本批修正）**：`skipped` 属**放行集合**。原实现把「产物缺失且有 `[跳过]`」排在「有 `[失败]`」之前 ⇒ 两标记同时出现时判 skipped，等于**把脚本报的失败洗成通过**。已改为 `[失败]` 先于 `[跳过]`，并由 `test_classify_failed_beats_skipped` 锁定。实测 06c 单次运行只走其中一个分支，正常路径零影响。
+- 产物没出来时 06 主日报的 `anchors_missing = 全部基线锚点`（**不伪造对比**）。
+- `_run_one` 遇声明缺失也收敛成 `tri="missing"` + `error` 且**不试跑**（`seconds == 0.0`）。
+
+### 四、★隔离实测取证：`--output-dir` 兜不住 latest，三个 env 缺一不可
+
+不靠假设，逐个脚本在隔离环境实跑（沿用 F21 教训：`06r --output-dir` 曾写穿真实日报）。隔离参数＝`OPTION_PROJECT_ROOT` + `OPTION_LATEST_REPORTS_DIR` + `OPTION_REPORTS_DIR` + `--output-dir`：
+
+| 脚本 | RC | 耗时 | 产物字节 | 附带产物 |
+|---|---|---|---|---|
+| `06_report.py` | 0 | 1s | 78843 | — |
+| `06b_b2b_report.py` | 0 | 9s | 18168 | pdf 320917／png 2646619／盘友圈文章 8335／异动榜卡片 52855 |
+| `06c_betting_card.py` | 0 | 1s | 60878 | — |
+| `06r_interpret_report.py` | 0 | 2s | 53245 | — |
+
+- ★**关键发现**：给了 `--output-dir`，`06b` 与 `06r` **仍会写「最新XXX」**——`06b:530 _write_latest_with_guard` → `LATEST_B2B_REPORT`；`06r:1591 LATEST_FILE.write_text`（其条件只提 `cur`/`data_date`，**不看 `output_dir`**）；PDF/PNG/文章稿的 latest 副本走 `LATEST_B2B_REPORT.parent` ⇒ **三个 env 缺一不可，漏设即写穿且不可逆**。该事实由参数化用例 `test_latest_writes_are_not_guarded_by_output_dir` 用 AST 锁定；将来若真加了保护，用例会失败提醒才可放宽。
+- **写穿验证**：真实日报目录 `D:\办公文件\日报\期权观测系统\最新`（11 个文件）md5 跑前跑后**零变化**；生产 `data/card_status.json` mtime 未变。
+- ★**06c 隔离态刻意不写账本**（`isolated = bool(output_dir)`、`_rec()` 内 `if isolated: return`）⇒ 验证期读不到三态账本，只能解析 stdout，故纪律②的字节下限是唯一硬判据。
+
+### 五、端到端取证
+
+临时探针把 `_find_target_version` 指向 current 自身实跑 `main()` ⇒ 动态挑出 **4** 个脚本，产物模板分别 `daily_report_{date}.md`／`b2b_report_{date}.md`／`期权押注解读卡_{date}.html`／`interpret_{date}.md`，四者全部 ✅ 产物达标，`main()` **返回码 0**。报告落 `工作区/08_验证报告.md`（逐脚本表格 + 锚点对比 + 失败明细 stdout/stderr 尾部各 2000 字 + 结论）。
+
+### 六、★顺带收口同源缺陷：产出证据的三个脚本仍拿副本当项目根
+
+批次2 只改了 `update_map`/`export_structure` 的项目根，但**产出证据的三个脚本**仍是 `PROJECT_ROOT = SCRIPT_DIR.parent`：
+
+| 脚本 | 分叉后果 |
+|---|---|
+| `preflight_check.py:22` | 预检报告落副本 |
+| `capture_baseline.py:19` | ★基线 JSON + 基线报告落副本 ⇒ **预检拿副本基线比副本代码，发布链在副本里自洽跑绿而真实基线永不更新** |
+| `run_checks.py:23` | 体检报告落副本 ⇒「体检通过」有**两个互不相通的版本** |
+
+三者已改为委托 `common.paths.get_project_root()`；从 `releases/v0.3.47/code/` 实际加载四脚本，`PROJECT_ROOT` 全部回到真实根。★这份分叉**永远不会被体检发现**——双目录一致性只比 `.py`，不比 `.md`/`.json`。
+
+★**刻意不动**其余 12 个用 `SCRIPT_DIR.parent` 的脚本（`apply_staging`/`switch_version`/`rollback`/`init_releases`/`run_active`/`git_menu`/`pick_date`/`fetch_rates`/`backfill_rates`/`margin_readiness`/`export_full_source`/`make_copyright_doc`）。判据＝「是否产出会被当作证据/基线的文件」；`run_active` 本来就该以自身所在目录为作用域（跑的就是副本代码）。扩大范围属新决策，须另批。
+
+### 七、验证结果
+
+- 新建 `tests/test_postflight_coverage.py`：**37 项全绿**（A 覆盖清单动态 7／B 产物名 6／C 字节下限 4／D 三态判定 7／E 隔离 7／F 项目根委托 6）。
+- 扩两处既有遍历清单：`test_tool_scripts_delegate_project_root` 2 → **6** 个脚本、`test_module_info_consumers_delegate_shared_parser` 4 → **5** 个（★`run_checks.py` 刻意不列，它只调子进程跑 `verify_*.py`，自己不解析 `MODULE_INFO`）。`test_structure_export_dynamic.py` **23 项仍全绿**。
+- 全量功能测试 **906 项 RC=0、无 FAILED/ERROR**（体检内嵌口径 891 项通过 ＝ 批次2 的 854 + 本批 37）。
+- `capture_baseline.py` 重捕 RC=0（纳入 **15** 脚本／锚点 **11** 个）；`run_checks.py` **9/9 全部通过**。
+- ★**老版本天然兼容**：`releases/v0.3.40/code/` 只有 `06_report`/`06b`/`06r`（**无 06c**）⇒ 动态发现回滚到旧版不会因缺文件报错。
+- 副本同步：`preflight_check.py` `d27addfbe7b2f75a7bb573244be410b1`／`capture_baseline.py` `7ef3d075b783dabde1dd323e29ec07b5`／`run_checks.py` `b2b5637f33d0c130de3a450178c0fddf`／`postflight_check.py` `422f7fa7c6211698a3d165bd414550ee`，四对 md5 逐一一致、`py_compile` 全 OK。
+
+### 八、踩坑
+
+1. ★**两处守护测试首跑红＝断言自身缺陷，代码无缺陷**（本项目第三次应验「AST 遍历必须停在嵌套函数边界」）：
+   - `test_card_run_always_returns_zero` 用 `ast.walk(run)` 抓 Return，跨进了嵌套函数 `_rec()` 里的 bare `return`（`if isolated: return`）⇒ 误报「第 823 行返回非零」。修法＝新增 `_walk_stop_nested()`，遇 `FunctionDef`/`AsyncFunctionDef`/`ClassDef` 即停。
+   - `test_card_ledger_status_always_announced_on_stdout` 从**祖先 body**（模块级，stmt＝`run` 这个 FunctionDef）认领嵌套的 `_rec("failed")`，window 取成模块级语句 ⇒ 误报「第 867 行邻近没有 `[失败]` 打印」。修法＝新增 `_parent_map()` + `_enclosing_body()` 沿父指针上溯到**最近**的语句序列（body/orelse/finalbody/handlers），并在 `_rec_status_in` 里跳过 FunctionDef/ClassDef 型 stmt。
+2. ★**脚本文件名不能猜**：按 `code/06r_long_history_report.py` 查找报 `No such file`，实际是 **`code/06r_interpret_report.py`**（grep 输出里的 `06r` 只是简称）。列目录 `ls -1 code/06*.py` 优先于猜名。
+3. `pytest` 汇总行有时不落盘、`/tmp` 跨调用不持久 ⇒ 日志写项目工作区并在**同一条命令**内取数，且日志变量赋值须在重定向**之前**（否则「RC=1」可能只是日志没落盘的假象）。
+
 ## 批次2：工具脚本单一真相源归一（清单动态发现 + 项目根认 env + exec 清零）（2026-12-25）
 
 来源：批次1-P0 修 `capture_baseline.py` 白名单漏检时暴露的**同类缺陷在 `export_structure.py` 完全没修**，以及 `update_map.py`/`export_structure.py` 用 `SCRIPT_DIR.parent` 当项目根导致 SYSTEM_MAP 两份分叉。用户「批次2。。。批N一起批准执行」。

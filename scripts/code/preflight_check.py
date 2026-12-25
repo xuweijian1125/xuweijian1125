@@ -19,11 +19,6 @@ from datetime import datetime
 from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
-PROJECT_ROOT = SCRIPT_DIR.parent
-RELEASES_DIR = PROJECT_ROOT / "releases"
-CURRENT_FILE = RELEASES_DIR / "current.txt"
-SNAPSHOTS_DIR = PROJECT_ROOT / "snapshots"
-WORKSPACE_DIR = PROJECT_ROOT / "工作区"
 
 # 版本选择规则与 MODULE_INFO 解析统一取自 auto_version（单一真相源）。
 # 此前本文件与 postflight_check 各写一份 _parse_version/_find_target_version，
@@ -34,6 +29,18 @@ from auto_version import (  # noqa: E402
     find_pending_release,
     load_module_info_static,
 )
+
+# 项目根不再用 SCRIPT_DIR.parent（2026-12-25 批次3）。
+# 本脚本产出的是**证据**（工作区/07_预检报告.md），从 releases/<版本>/code/
+# 运行时证据会落进版本副本：发布链在副本里自洽跑绿，而真实项目根的预检报告
+# 永不更新 —— 分叉那份永远不会被体检发现（双目录一致性只比 .py、不比 .md）。
+from common.paths import get_project_root  # noqa: E402
+
+PROJECT_ROOT = get_project_root()
+RELEASES_DIR = PROJECT_ROOT / "releases"
+CURRENT_FILE = RELEASES_DIR / "current.txt"
+SNAPSHOTS_DIR = PROJECT_ROOT / "snapshots"
+WORKSPACE_DIR = PROJECT_ROOT / "工作区"
 
 
 def _read_current() -> str:

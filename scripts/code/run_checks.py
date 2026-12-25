@@ -20,7 +20,16 @@ from datetime import datetime
 from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
-PROJECT_ROOT = SCRIPT_DIR.parent
+
+# 项目根不再用 SCRIPT_DIR.parent（2026-12-25 批次3）。
+# 体检产出的是**证据**（工作区/10_体检报告.md）：从 releases/<版本>/code/
+# 运行时报告落进版本副本，真实项目根的体检报告永不刷新，而副本那份永远不会
+# 被任何检查发现 —— 等于「体检通过」这句话有两个互不相通的版本。
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+from common.paths import get_project_root  # noqa: E402
+
+PROJECT_ROOT = get_project_root()
 TESTS_DIR = PROJECT_ROOT / "tests"
 WORKSPACE_DIR = PROJECT_ROOT / "工作区"
 REPORT_FILE = WORKSPACE_DIR / "10_体检报告.md"

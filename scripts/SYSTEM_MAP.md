@@ -205,6 +205,10 @@
 
 格式：`[日期][脚本] 坑描述 → 预防措施`
 
+- [2026-12-25][postflight_check] ★**发布验证只跑 `06_report.py` 一个脚本 ⇒ 06b/06c/06r 改坏了照样报「通过 - 锚点齐全，建议替换」**；更糟的是 `06c.run()` 的 docstring 明写非零退出会让 `run_one_date` break 整条日链 ⇒ **恒 `return 0`，失败根本无法靠返回码传递**。→ 扩围为动态覆盖：`_report_scripts(baseline, code_dir)` ＝ 基线 `scripts` 键中 `06` 前缀 ∧ 副本在场（写死链集合已踩坑 **5 次**）；判定改看「产物在不在 + 够不够大 + stdout 三态」。★产物名只能从被验脚本自己的 `MODULE_INFO.outputs` 抽取（`_artifact_template`），**抽不到就 raise ValueError**——返回空串会让产物路径退化成目录本身、`exists()` 恒真 ＝ 把 fail-soft 请回来；★字节下限用 AST 静态读被验脚本的 `MIN_HTML_BYTES`（**绝不 exec**），md 类无此常量才回落模块级默认。
+- [2026-12-25][postflight_check] ★**校验器的默认值不得偏向「通过」**：`_classify` 原把「产物缺失且有 `[跳过]`」排在「有 `[失败]`」之前 ⇒ 两标记同时出现时判 `skipped`（属放行集合），**等于把脚本报的失败洗成通过**。→ `[失败]` 必须先于 `[跳过]` 判定；同理「基线里一个 06 脚本都没有」要报**失败**而非「无脚本可验，通过」、「无 pending release」要 RC=2（**「无需验证」≠「验证通过」**）。★顺序敏感的另半边：06c 的 `size_check` 失败时产物**已写盘但字节不足**，若不先查 `[失败]` 会误判 `empty` 丢掉真因。
+- [2026-12-25][postflight_check] ★**给了 `--output-dir` 仍会写穿真实交付目录**：实测 `06b:530 _write_latest_with_guard` → `LATEST_B2B_REPORT`（内含无条件 `write_text`）、`06r:1591 LATEST_FILE.write_text`（其条件只提 `cur`/`data_date`，**不看 `output_dir`**），PDF/PNG/文章稿的 latest 副本还走 `LATEST_B2B_REPORT.parent` ⇒ **`OPTION_PROJECT_ROOT` + `OPTION_LATEST_REPORTS_DIR` + `OPTION_REPORTS_DIR` 三个 env 缺一不可，漏设即不可逆写穿**。验证手段：跑前跑后对真实「最新」目录逐文件 md5（实测 11 个文件零变化）。★另：06c 隔离态**刻意不写状态账本**（`isolated = bool(output_dir)`），验证期读不到三态账本、只能解析 stdout。
+- [2026-12-25][preflight/capture_baseline/run_checks] ★**「产出证据」的脚本用 `SCRIPT_DIR.parent` 当项目根 ＝ 发布链在版本副本里自洽跑绿**：`capture_baseline.py` 把基线 JSON + 基线报告写进副本 ⇒ 预检**拿副本基线比副本代码**，真实基线永不更新；`run_checks.py` 把体检报告写进副本 ⇒「体检通过」有**两个互不相通的版本**。这份分叉**永远不会被体检发现**（双目录一致性只比 `.py`、不比 `.md`/`.json`）。→ 凡「产出会被当作证据/基线的文件」的脚本一律委托 `common.paths.get_project_root()`；★**刻意不动**其余 12 个（`apply_staging`/`switch_version`/`rollback`/`init_releases`/`run_active`/`git_menu`/`pick_date`/`fetch_rates`/`backfill_rates`/`margin_readiness`/`export_full_source`/`make_copyright_doc`）——`run_active` 本就该以自身所在目录为作用域（跑的就是副本代码），扩大范围属新决策须另批。
 - [2026-12-25][export_structure/update_map] ★**工具脚本用 `SCRIPT_DIR.parent` 当项目根，从 `releases/<版本>/code/` 运行会在版本副本里生成第二份 SYSTEM_MAP.md 与 工作区/，而分叉那份永远不会被体检发现**（双目录一致性只比 `.py`、不比 `.md`）。实证残留 `releases/v0.3.47/SYSTEM_MAP.md`（77447 bytes、与真实根差 40 行）。→ 一律委托 `common.paths.get_project_root()`：env `OPTION_PROJECT_ROOT` 且过判据才采信、否则沿 parents 向上探测、兜底 `PROJECT_ROOT`。★**判据必须双条件** `(p/"code").is_dir() and (p/"releases"/"current.txt").is_file()`——`releases/<版本>/` 下同样有 `code/`，单看 `code/` 会把副本根误判为项目根。
 - [2026-12-25][auto_version] ★**静态提取器只捕获标量，MODULE_INFO 的列表值被整体丢弃**——`key_functions`/`outputs`/`anchors_*`/`preserved_features`/`known_pitfalls` 全部拿不到。把消费方从 `exec` 改为委托静态提取时，若不同步修提取器，等于**用一个静默降级换另一个**（`03_关键函数.md` 会从 3300 行/71 小节渲染成空文件）。→ 新增 `_UNRESOLVED` 哨兵 + `_resolve_literal(node, consts)`（Constant 直取／Name 回溯顶层常量／List·Tuple 全元素可解析才逐项解析／含函数调用与推导式判 `_UNRESOLVED`），**preflight/postflight/capture_baseline/export_structure/update_map 五方同时受益**。★委托前必须逐项比对无损：实测 13 业务脚本 × 10 字段 `scripts_with_diff=0`；★既有断言可能锁的正是旧缺陷（`test_report_anchors.py:281` 原写 `assert "outputs" not in info`）。
 - [2026-12-25][export_structure] ★**同一个缺陷只修了一半**：批次1-P0 把 `capture_baseline.py` 的硬编码 `BUSINESS_SCRIPTS` 改成动态发现，`export_structure.py:26-30` 的**同名同内容列表一个字没动** ⇒ 预检覆盖 06c 了，导出的结构/关键函数文档仍漏掉 `04b`/`04c`/`06b`/`06c`/`06r`。→ 判定逻辑只允许存在一处，外部消费方委托而非复制常量/正则；守护测试须**同时禁止任一消费方自己复制 `\d\d[a-z]?` 正则**。改后纳入 10→15、`02_项目结构.md` 983→1460 行、`03_关键函数.md` 3300→5707 行（函数小节 71→126）。
@@ -420,7 +424,7 @@
 <!-- AUTO_START：以下由 update_map.py 自动生成，勿手动修改 -->
 
 
-_自动生成时间：2026-12-25 21:15:48_
+_自动生成时间：2026-12-25 22:00:27_
 
 ### 模块清单
 
@@ -763,7 +767,7 @@ _自动生成时间：2026-12-25 21:15:48_
 - os: Windows 11
 - machine: AMD64
 - mem_total_gb: 63.6
-- mem_available_gb: 38.0
+- mem_available_gb: 38.2
 - cpu_cores: 8
 - cpu_threads: 16
 
