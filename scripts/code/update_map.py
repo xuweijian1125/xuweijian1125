@@ -113,6 +113,15 @@ def render_auto_section(modules: List[Dict]) -> str:
         ver = m.get("version", "—")
         inputs = ", ".join(m.get("inputs", [])) or "—"
         outputs = ", ".join(m.get("outputs", [])) or "—"
+        # ★条件产物并入「输出」列而不新增小节：它依赖本机 Word/Pillow 在场，
+        #   缺库时脚本只提醒不阻断，故不进 MODULE_INFO.outputs（postflight 会按
+        #   outputs 里含 {date} 的归档产物做存在性硬判，条件产物进去会在没装
+        #   Word 的机器上必然误报失败）。这里只做如实登记，避免「产物无声明」。
+        #   刻意不新开 ### 小节：SYSTEM_MAP 的 ### 计数是人工区完好性的校验锚。
+        opt = m.get("optional_outputs", [])
+        if opt:
+            outputs += "；条件产物（依赖本机 Word/Pillow，缺库只提醒不阻断）：" \
+                       + ", ".join(opt)
         lines.append(f"| {name} | {ver} | {inputs} | {outputs} |")
     lines.append("")
 

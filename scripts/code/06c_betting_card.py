@@ -55,7 +55,7 @@ from typing import List, Optional, Tuple
 
 import pandas as pd
 
-SCRIPT_VERSION = "0.1.2"
+SCRIPT_VERSION = "0.1.3"
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -746,8 +746,8 @@ def _footnote(ov_payload, groups, idx_names, n_days):
              "故本卡只用<b>绝对水平与日变化</b>，不用历史分位。<br>")
     L.append("死区阈值（押注 "
              f"{DEAD_ZONE:.0%}、份额 {SHARE_DEAD:.1%}）、颜色语义、"
-             f"归组门槛（{MIN_COV:.0%}）、价值排序均为<b>待用户确认的参数</b>，"
-             "本次正式化沿用原型原值未作调整。<br>")
+             f"归组门槛（{MIN_COV:.0%}）、价值排序<b>沿用原型原值，已确认为本卡既定口径</b>；"
+             "如需调整须走发布流程改阈值常量，不在卡内临时变更。<br>")
     L.append("</div>")
     return "".join(L)
 
@@ -859,10 +859,21 @@ def run(data_date: Optional[str] = None, output_dir: Optional[str] = None) -> in
     # 退出码或文件存在性的检查，必须量到字节数才算数。不达标只记 failed，
     # 绝不生成占位内容凑数（不伪造）。
     nbytes = len(html.encode("utf-8"))
-    landed = [t for t in targets if t.exists()]
+    # ★磁盘字节必须实读：原实现 landed 只判 exists()，文件在但被写空/写截断
+    #   时仍记 ok——把「渲染有内容」当成「磁盘有内容」，等于没校验落盘。
+    #   判据用 >= 不用 ==：Windows 文本模式写入把 LF 转 CRLF，磁盘字节恒大于
+    #   渲染字节（实测账本 61154 vs 磁盘 61641，差 487＝换行个数，非缺陷）。
+    #   账本 bytes 仍记渲染字节，口径不变（测试与体检都按此比对）。
+    disk = {t: (t.stat().st_size if t.exists() else 0) for t in targets}
+    landed = [t for t in targets if disk[t] >= max(nbytes, MIN_HTML_BYTES)]
     if nbytes < MIN_HTML_BYTES or len(landed) != len(targets):
+        short = "、".join(
+            f"{t.name} 磁盘 {disk[t]}B" for t in targets
+            if disk[t] < max(nbytes, MIN_HTML_BYTES)
+        )
         msg = (f"渲染 {nbytes} 字节（下限 {MIN_HTML_BYTES}）、"
-               f"落盘 {len(landed)}/{len(targets)}")
+               f"落盘 {len(landed)}/{len(targets)}"
+               + (f"；不达标：{short}" if short else ""))
         print(f"[失败] 解读卡产物不完整：{msg}")
         _rec("failed", stage="size_check", reason=msg, targets=targets, nbytes=nbytes)
         return 0

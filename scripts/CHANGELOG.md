@@ -1,9 +1,81 @@
 # 期权观测系统 · 迭代日志
 
 > 最后更新：2026-12-25
-> 当前版本：**v0.3.47**（批8-C 前置：解读卡 fail-soft 根治，静默失败落状态账本 + 体检第 9 项报警）｜**00 v0.2.8** / 02 v0.3.9 / 03 v0.4.16 / 04 v0.2.9 / 04b v0.1.0 / 04c v0.1.0 / 05 v0.2.3 / 05b v0.1.13 / 06 v0.6.20 / 06b v0.4.13 / **06c v0.1.2** / 06r v0.6.1 / 07 v0.1.16
-> 数据状态：短历史 34 个交易日（2026-11-09 起，最新 2026-12-24），6 标的；利率真实性 100%（34/34）；长历史观测层 IV 20150209→20261222（2883 交易日，asof 20261222）+ PCR 20150209→20261223（2884 交易日，asof 20261221/20261223 混合），均为冻结快照
+> 当前版本：**v0.3.48**（批次4＋批次5 合并发布：MODULE_INFO 声明与真实落盘对齐 + 解读卡磁盘字节校验）｜**00 v0.2.8** / 02 v0.3.9 / 03 v0.4.16 / 04 v0.2.9 / 04b v0.1.0 / 04c v0.1.0 / 05 v0.2.3 / 05b v0.1.13 / **06 v0.6.21** / **06b v0.4.14** / **06c v0.1.3** / **06r v0.6.2** / 07 v0.1.16
+> 数据状态：短历史 35 个交易日（2026-11-09 起，最新 2026-12-25），6 标的；长历史观测层 IV 20150209→20261222（2883 交易日，asof 20261222）+ PCR 20150209→20261223（2884 交易日，asof 20261221/20261223 混合），均为冻结快照
 > 数据新鲜度由「下载两融.bat / 下载指数权重.bat / 09:30定时任务」负责；「一键运行.bat」只消费缓存出报告
+
+## 批次4＋批次5：MODULE_INFO 声明与真实落盘对齐 + 解读卡磁盘字节校验（2026-12-25，v0.3.47 → v0.3.48，★一次多文件声明发布）
+
+来源：全量扫描缺口清单中的「声明说谎」与「产物无校验」两类。用户「批次2。。。批N一起批准执行」⇒ 批次4（声明修正）与批次5（06c 磁盘字节校验 + contract_map 核查）**合并为一次多文件增量声明发布**，整批只吃一个版本号。
+
+### 1. 五项改动
+
+| # | 改动 | 位置 | 性质 |
+|---|---|---|---|
+| 1 | `MODULE_INFO.outputs` 路径说谎修正 | `06_report.py`／`06b_b2b_report.py`／`06r_interpret_report.py` | 业务脚本，走发布链 |
+| 2 | 06c 脚注「待用户确认参数」固化为实测值 + 确定口径 | `06c_betting_card.py::_footnote` | 业务脚本 |
+| 3 | ★06b 幽灵声明替换为真名（`_build_a_table`/`_build_b_table` → `_build_a_section`/`_build_b_section`） | `06b_b2b_report.py::MODULE_INFO.key_functions` | 业务脚本 |
+| 4 | ★新发现：06b 四类条件产物补声明 ⇒ 新增 `optional_outputs` 键 | `06b_b2b_report.py` + `update_map.py` 渲染 | 业务脚本 + 工具脚本 |
+| 5 | 06c.run() 补「磁盘字节 ≥ 渲染字节 且 ≥ MIN_HTML_BYTES」校验 | `06c_betting_card.py:861-893` | 业务脚本（批次5-1） |
+| 6 | `export_structure.py` 模板示例 `weather_commentary`（已废弃不再调用）→ 在役 `_wall_gloss` | `export_structure.py:259-262` | 工具脚本旁路 |
+
+### 2. ★为什么四类产物不能写进 `outputs`（批次3 引入的新耦合）
+
+06b 真实还有 pdf（`:537`/`:541`）、png（`:553`/`:557`）、盘友圈文章（`:570`/`:574`）、异动榜卡片（`:582`/`:586`）四类产物完全未声明。但**写进 `outputs` 会直接炸发布验证**：
+
+- `postflight_check._artifact_template()` 要求含 `{date}` 的归档产物**恰好 1 种**（`len(names) != 1` 即 `raise`）⇒ 从 1 种变 5 种必然报错；
+- pdf/png 依赖本机 Word/Pillow 在场（`06b:534-535` 原注释「失败只提醒不阻断——MD 始终可用」）⇒ 硬判会在没装 Word 的机器上**必然误报失败**。
+
+⇒ 方案：06b 新增 `optional_outputs` 键（8 条，全仓首次出现此键），由 `update_map.py` 渲染进文档。★渲染**刻意并入现有「输出」列、不新开 `### ` 小节**——SYSTEM_MAP 的 `^### ` 计数 **23** 是人工区完好性校验锚。
+
+★**改 `outputs` 必须保持每个报告脚本恰好 1 种含 `{date}` 的归档产物名**，四模板改前改后逐字一致（`daily_report_{date}.md`／`b2b_report_{date}.md`／`期权押注解读卡_{date}.html`／`interpret_{date}.md`），故 `tests/test_postflight_coverage.py` 的四模板参数化断言不红。
+
+### 3. ★幽灵声明的性质是「名字写错」不是「多余声明」
+
+批次2 登记的 06b 声明漂移，勘察后查明源码真名 `_build_a_section`（`06b:332`）／`_build_b_section`（`:358`），由 `build_b2b_report:433` 调用、**在役** ⇒ 声明里的 `_build_a_table`/`_build_b_table` 既是不存在的幽灵，**又让两个在役函数漏声明**。正确修法是替换成真名，删除会造成新漂移。修好后按 strict 对账设计意图清空 `tests/test_structure_export_dynamic.py::KNOWN_MISSING_DECLARATIONS`（登记集变 `{}`）。
+
+### 4. ★声明用机械抽取生成，不手抄
+
+`patch_apply._verify_unchanged:315-361` **只校验函数 hash，完全不校验 MODULE_INFO 内容** ⇒ 手抄上百行声明抄漏在役字段（`anchors_a`/`anchors_b`/`preserved_features`）**不会被任何环节拦下，会静默上线**。故写一次性生成器：AST 定位块边界（与 `patch_apply` 同口径）→ 定点替换（每处断言 `count == 1`）→ **用生产解析器回读验证**（`load_module_info_static` + `postflight_check._artifact_template`），把「改声明会不会弄坏发布验证」提前到生成阶段暴露。实测输出 4 文件／5 operations。
+
+### 5. contract_map 停更核查结论（批次5-2）＝设计内已披露截断，无需改码
+
+实测 `contract_map_sh.parquet` 13026 行、`first_date` 最大 **2026-12-04**；`contract_map_sz.parquet` 8700 行、`list_date`/`first_date` 最大 **2026-12-01**；`contract_map_sh_missing.json` 为 36 个合约码。披露链已闭环：`04c_long_history_pcr.py:250-291`（打印「contract_map 停在 {cutoff}，qqday 行情到 {qq_max}」）＋ `06r_interpret_report.py:1400-1406`（「⚠ contract_map 存在时间截断（已知缺口，尚未修复）」）、`:98` 声明三项披露字段**必须原样转述**。⇒ 属冻结长历史快照的已知缺口，非新缺陷、不影响在役链路。
+
+### 6. 06c 磁盘字节校验（批次5-1）
+
+原实现 `landed` 只判 `exists()`，文件在但被写空/写截断也算成功。改为实读磁盘字节：
+
+```python
+nbytes = len(html.encode("utf-8"))
+disk = {t: (t.stat().st_size if t.exists() else 0) for t in targets}
+landed = [t for t in targets if disk[t] >= max(nbytes, MIN_HTML_BYTES)]
+if nbytes < MIN_HTML_BYTES or len(landed) != len(targets):
+    ... _rec("failed", stage="size_check", reason=msg, targets=targets, nbytes=nbytes)
+```
+
+★**判据用 `>=` 不能用 `==`**：Windows 文本模式 LF→CRLF，实测账本 61154 vs 磁盘 61641、差 **487 = CRLF 个数**，用等于会天天误报失败。`bytes` 字段语义保持「渲染字节」未改（`test_card_status_ledger.py:316/:319` 夹具 html 无换行故仍成立）；★本批是把体检层 `verify_card_status.py:166` 已有的 `st_size >= min_bytes` 判据**下沉到生产脚本自身**。
+
+### 7. 验证结果（发布链全绿）
+
+| 环节 | 结果 |
+|---|---|
+| `apply_staging.py` | RC=0，`v0.3.47 → v0.3.48`；版本自动递增 06 `0.6.21`／06b `0.4.14`／06c `0.1.3`／06r `0.6.2`，已回写工作目录 |
+| `preflight_check.py` | RC=0，`[通过] 无问题` |
+| `postflight_check.py` | **RC=0，四脚本全「✅ 产物达标」**：06 0.8s/78843B、06b 9.3s/18168B、06c 0.6s/60926B、06r 1.7s/53245B（下限均 1024）⇒ ★批次3 扩围后**首次实战通过**，证明改 outputs 未破坏 `_artifact_template` |
+| `switch_version.py --to v0.3.48` | RC=0，`current.txt: v0.3.47 → v0.3.48` |
+| `cp -p releases/v0.3.48/code/*.py code/` | RC=0，顶层 `.py` md5 双目录**不一致数 = 0** |
+| `capture_baseline.py` | RC=0，**15 脚本／11 锚点**，四脚本新版本号已入快照 |
+| 全量功能测试 | **RC=0，891 项**（`-p no:warnings --tb=no` 干净口径，与体检内嵌 891 一致） |
+| `run_checks.py` | **9/9 全通过** |
+| 定向守护测试 | 4 组（structure_export_dynamic／postflight_coverage／card_status_ledger／report_anchors）**102 项 RC=0** |
+
+### 8. 踩坑
+
+- ★**工具脚本改完必须同时 `cp -p` 到「current 版本」与「pending 新版本」两份副本**：只同步 v0.3.47，会被 switch 之后的 `cp -p releases/v0.3.48/code/*.py code/` **反向覆盖**回旧内容。本批已同步两份，md5 三方一致（`export_structure.py eb984da2b2b4787e46c6daa9e7420f68`、`update_map.py b8b553aee4a08553506f4fa3c945c82f`）。
+- ★**BOM 事实纠正**：全仓带 BOM（`efbbbf`）的**只有** `capture_baseline.py` 与 `export_structure.py`；`update_map.py` **不带 BOM**（首 3 字节 `222222` = docstring 引号），此前记忆有误。
+- ★**pytest 汇总行在沙箱里不落盘**：`-q` 的 `N passed` 行两次都没写进日志，日志只有进度点与 warnings ⇒ 取数须用「干净口径进度点计数」（`-p no:warnings --tb=no` 后 `tr -cd '.' | wc -c` = 891）交叉体检内嵌口径；★**首次带 warnings 的日志点数 953 是污染的**（warning 文本里有点号），不可当测试数引用。
 
 ## 批次3：postflight 验证扩围到全部报告脚本（动态清单 + 产物非空硬判 + 隔离三变量）（2026-12-25）
 

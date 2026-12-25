@@ -256,10 +256,13 @@ def _render_template() -> str:
                 "target": "06_report.py",
                 "operations": [
                     {
+                        # ★示例必须用在役函数：原示例 weather_commentary 在
+                        #   06_report.py 里虽仍有 def，但已废弃不再被调用，
+                        #   拿它当范例会把下次改动引向死函数。
                         "op": "replace_function",
-                        "name": "weather_commentary",
-                        "expected_signature": "def weather_commentary(r):",
-                        "code": "def weather_commentary(r):\n    \"\"\"天气解读\"\"\"\n    # ... AI 填完整新函数 ...\n    pass\n",
+                        "name": "_wall_gloss",
+                        "expected_signature": "def _wall_gloss(state) -> str:",
+                        "code": "def _wall_gloss(state) -> str:\n    \"\"\"墙位术语解释\"\"\"\n    # ... AI 填完整新函数 ...\n    return state\n",
                     },
                 ],
             },

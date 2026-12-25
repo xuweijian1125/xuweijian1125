@@ -205,6 +205,10 @@
 
 格式：`[日期][脚本] 坑描述 → 预防措施`
 
+- [2026-12-25][MODULE_INFO/postflight_check] ★**改 `outputs` 声明会直接影响发布验证判定**（批次3 引入的新耦合）：`_artifact_template()` 要求含 `{date}` 的归档产物**恰好 1 种**，多写或少写都会 raise／误判。06b 的 pdf、png、盘友圈文章、异动榜卡片四类产物**不能塞进 `outputs`**——既会从 1 种变 5 种炸掉抽取，又因依赖本机 Word/Pillow 而在没装的机器上必然误报失败。→ 用新键 `optional_outputs` 承载条件产物，由 `update_map.py` 渲染进「输出」列；★渲染刻意**不新开 `### ` 小节**，因为 SYSTEM_MAP 的 `^### ` 计数（23）是人工区完好性校验锚。四模板名（`daily_report_{date}.md`／`b2b_report_{date}.md`／`期权押注解读卡_{date}.html`／`interpret_{date}.md`）必须逐字不动。
+- [2026-12-25][apply_staging/patch_apply] ★**手抄 MODULE_INFO 声明抄漏在役字段不会被任何环节拦下**：`patch_apply._verify_unchanged:315-361` **只校验函数 hash，完全不校验 MODULE_INFO 内容** ⇒ 上百行声明漏掉 `anchors_a`/`anchors_b`/`preserved_features` 会**静默上线**。→ 声明一律机械抽取生成（AST 定位块边界，与 `patch_apply` 的 `_func_start_line`/`_func_end_line`/`_find_module_info_range` 同口径；每处定点替换断言 `count == 1`），并用**生产解析器回读验证**（`load_module_info_static` + `_artifact_template`），把「改声明会不会弄坏发布验证」提前到生成阶段暴露。
+- [2026-12-25][工具脚本发布旁路] ★**工具脚本改完只同步 current 版本副本会被反向覆盖**：发布流程末尾有 `cp -p releases/<新版本>/code/*.py code/`，若 `export_structure.py`/`update_map.py` 只 `cp -p` 到 v0.3.47，`switch_version` 到 v0.3.48 后会被副本里的旧内容**覆盖回去**。→ 改动落在 pending 发布期间时，工具脚本必须**同时** `cp -p` 到「current 版本」与「pending 新版本」两份副本，并逐一 md5 三方对账。★另：全仓带 BOM（`efbbbf`）的**只有** `capture_baseline.py` 与 `export_structure.py`，`update_map.py` **不带 BOM**（首 3 字节 `222222` = docstring 引号），读它不必 `utf-8-sig` 但读了也无害。
+- [2026-12-25][06c/产物校验] ★**磁盘字节与渲染字节在 Windows 上天然不等**：文本模式写盘 LF→CRLF，实测账本 61154 vs 磁盘 61641、差 **487 = CRLF 个数** ⇒ 06c 补「写盘成功不等于有内容」校验时判据**必须用 `>=` 不能用 `==`**（`disk[t] >= max(nbytes, MIN_HTML_BYTES)`），用等于会天天误报失败。`bytes` 字段语义保持「渲染字节」`len(html.encode("utf-8"))` 未改；★原 `landed` 只判 `exists()`，文件在但被写空/写截断也算成功。本批实质是把体检层 `verify_card_status.py:166` 已有的 `st_size >= min_bytes` 判据**下沉到生产脚本自身**。
 - [2026-12-25][postflight_check] ★**发布验证只跑 `06_report.py` 一个脚本 ⇒ 06b/06c/06r 改坏了照样报「通过 - 锚点齐全，建议替换」**；更糟的是 `06c.run()` 的 docstring 明写非零退出会让 `run_one_date` break 整条日链 ⇒ **恒 `return 0`，失败根本无法靠返回码传递**。→ 扩围为动态覆盖：`_report_scripts(baseline, code_dir)` ＝ 基线 `scripts` 键中 `06` 前缀 ∧ 副本在场（写死链集合已踩坑 **5 次**）；判定改看「产物在不在 + 够不够大 + stdout 三态」。★产物名只能从被验脚本自己的 `MODULE_INFO.outputs` 抽取（`_artifact_template`），**抽不到就 raise ValueError**——返回空串会让产物路径退化成目录本身、`exists()` 恒真 ＝ 把 fail-soft 请回来；★字节下限用 AST 静态读被验脚本的 `MIN_HTML_BYTES`（**绝不 exec**），md 类无此常量才回落模块级默认。
 - [2026-12-25][postflight_check] ★**校验器的默认值不得偏向「通过」**：`_classify` 原把「产物缺失且有 `[跳过]`」排在「有 `[失败]`」之前 ⇒ 两标记同时出现时判 `skipped`（属放行集合），**等于把脚本报的失败洗成通过**。→ `[失败]` 必须先于 `[跳过]` 判定；同理「基线里一个 06 脚本都没有」要报**失败**而非「无脚本可验，通过」、「无 pending release」要 RC=2（**「无需验证」≠「验证通过」**）。★顺序敏感的另半边：06c 的 `size_check` 失败时产物**已写盘但字节不足**，若不先查 `[失败]` 会误判 `empty` 丢掉真因。
 - [2026-12-25][postflight_check] ★**给了 `--output-dir` 仍会写穿真实交付目录**：实测 `06b:530 _write_latest_with_guard` → `LATEST_B2B_REPORT`（内含无条件 `write_text`）、`06r:1591 LATEST_FILE.write_text`（其条件只提 `cur`/`data_date`，**不看 `output_dir`**），PDF/PNG/文章稿的 latest 副本还走 `LATEST_B2B_REPORT.parent` ⇒ **`OPTION_PROJECT_ROOT` + `OPTION_LATEST_REPORTS_DIR` + `OPTION_REPORTS_DIR` 三个 env 缺一不可，漏设即不可逆写穿**。验证手段：跑前跑后对真实「最新」目录逐文件 md5（实测 11 个文件零变化）。★另：06c 隔离态**刻意不写状态账本**（`isolated = bool(output_dir)`），验证期读不到三态账本、只能解析 stdout。
@@ -424,7 +428,7 @@
 <!-- AUTO_START：以下由 update_map.py 自动生成，勿手动修改 -->
 
 
-_自动生成时间：2026-12-25 22:00:27_
+_自动生成时间：2026-12-25 22:38:47_
 
 ### 模块清单
 
@@ -438,10 +442,10 @@ _自动生成时间：2026-12-25 22:00:27_
 | 04c_long_history_pcr.py | 0.1.0 | data/long_history/external/qqday/sh/shqq_history.parquet, data/long_history/external/qqday/sz/szqq_history.parquet, data/long_history/external/history/contract_map_sh.parquet, data/long_history/external/history/contract_map_sz.parquet, data/long_history/config/iv_history_rules.json | data/features/pcr_long_history_levels.parquet, data/features/pcr_long_history_pct.parquet, data/features/pcr_long_history_current.parquet, data/features/pcr_long_history_state.json |
 | 05_validate_leadlag.py | 0.2.3 | data/features/features_history.parquet | data/validation/leadlag_report_{date}.xlsx |
 | 05b_structure_validation.py | 0.1.13 | data/features/features_history.parquet, data/indicators/indicators_{date}.parquet（可选） | data/validation/structure_{date}.parquet, data/validation/structure_events_history.parquet, data/validation/structure_report_{date}.xlsx, data/validation/structure_summary_{date}.md |
-| 06_report.py | 0.6.20 | data/features/features_pct_{date}.parquet, data/features/features_today_{date}.parquet | reports/daily_report_{date}.md（完整版归档）, 最新日报.md（完整版，根目录，每次覆盖，有日期守卫） |
-| 06b_b2b_report.py | 0.4.13 | data/features/features_pct_{date}.parquet, data/features/features_today_{date}.parquet, data/validation/structure_{date}.parquet（经 06_report._load_structure_map） | reports/b2b_report_{date}.md（B2B 版归档）, 最新B2B日报.md（B2B 版，根目录，每次覆盖，有日期守卫） |
-| 06c_betting_card.py | 0.1.2 | data/features/features_history.parquet（03 产出，标的级日度）, data/index_weights/宽基行业重叠_实测.json（实测成分股重叠覆盖率）, data/index_weights/industry/_fetch_meta.json（行业指数权威中文名） | 日报/期权观测系统/最新/期权押注解读卡_{date}.html（阅读件，每次覆盖）, 日报/期权观测系统/归档/期权押注解读卡_{date}.html（按日留存）, data/card_status.json（运行状态账本：ok/skipped/failed + 字节数 + 落盘目标 + 时间戳） |
-| 06r_interpret_report.py | 0.6.1 | data/features/features_pct_{date}.parquet, data/validation/structure_{date}.parquet（经 06._load_structure_map）, data/features/long_history_pct_current.parquet（04b 产出，缺失则观测节降级跳过）, data/features/pcr_long_history_current.parquet（04c 产出，缺失则观测节降级跳过）, data/features/pcr_long_history_state.json（04c 记账，跨源偏差/截断等披露字段来源） | reports/interpret_{date}.md（内部归档）, 最新解读报告.md（根目录） |
+| 06_report.py | 0.6.21 | data/features/features_pct_{date}.parquet, data/features/features_today_{date}.parquet | 日报/期权观测系统/归档/daily_report_{date}.md（完整版归档，按日留存）, 日报/期权观测系统/最新/最新日报.md（完整版，每次覆盖，有日期守卫） |
+| 06b_b2b_report.py | 0.4.14 | data/features/features_pct_{date}.parquet, data/features/features_today_{date}.parquet, data/validation/structure_{date}.parquet（经 06_report._load_structure_map） | 日报/期权观测系统/归档/b2b_report_{date}.md（B2B 版归档，按日留存）, 日报/期权观测系统/最新/最新B2B日报.md（B2B 版，每次覆盖，有日期守卫）；条件产物（依赖本机 Word/Pillow，缺库只提醒不阻断）：日报/期权观测系统/归档/b2b_report_{date}.pdf（需本机 Word，缺则跳过）, 日报/期权观测系统/归档/b2b_report_{date}.png（微信长图，需 Pillow）, 日报/期权观测系统/归档/盘友圈文章_{date}.md, 日报/期权观测系统/归档/异动榜卡片_{date}.png（需 Pillow）, 日报/期权观测系统/最新/最新B2B日报.pdf（Word 在场时复制）, 日报/期权观测系统/最新/最新B2B日报.png（Pillow 在场时复制）, 日报/期权观测系统/最新/最新盘友圈文章稿.md, 日报/期权观测系统/最新/最新异动榜卡片.png（Pillow 在场时复制） |
+| 06c_betting_card.py | 0.1.3 | data/features/features_history.parquet（03 产出，标的级日度）, data/index_weights/宽基行业重叠_实测.json（实测成分股重叠覆盖率）, data/index_weights/industry/_fetch_meta.json（行业指数权威中文名） | 日报/期权观测系统/最新/期权押注解读卡_{date}.html（阅读件，每次覆盖）, 日报/期权观测系统/归档/期权押注解读卡_{date}.html（按日留存）, data/card_status.json（运行状态账本：ok/skipped/failed + 字节数 + 落盘目标 + 时间戳） |
+| 06r_interpret_report.py | 0.6.2 | data/features/features_pct_{date}.parquet, data/validation/structure_{date}.parquet（经 06._load_structure_map）, data/features/long_history_pct_current.parquet（04b 产出，缺失则观测节降级跳过）, data/features/pcr_long_history_current.parquet（04c 产出，缺失则观测节降级跳过）, data/features/pcr_long_history_state.json（04c 记账，跨源偏差/截断等披露字段来源） | 日报/期权观测系统/归档/interpret_{date}.md（内部归档，按日留存）, 日报/期权观测系统/最新/最新解读报告.md（每次覆盖） |
 | 07_scorecard.py | 0.1.16 | data/features/features_history.parquet | data/scorecard/scorecard_{date}.xlsx, data/scorecard/scorecard_summary_{date}.md |
 
 ### 锚点清单（替换时逐条对照）
@@ -517,7 +521,7 @@ _自动生成时间：2026-12-25 22:00:27_
 - **05_validate_leadlag.py**：build_targets, group_test, regression_test, event_study, walk_forward, sample_size_check, lag_scan, strict_lag_verdict, _bh_fdr
 - **05b_structure_validation.py**：compute_structure_labels, define_events, compute_lead_time, stratified_event_study, conditional_hit_rate, baseline_compare, _share_signal_shared
 - **06_report.py**：build_a_section, build_b_section, run, _get_direction_tag, interpret_row, _persist_text, _wall_gloss, _capital_divergence_note, _collect_signals_for, _signal_line, _proxy_mech_for, _fmt_direction, _fmt_wall_dist, _fmt_own_label, _minor_proxy_notes, _fmt_shape_line, _rebalance_note, _data_dictionary, _dict_lookup, weather_commentary(已废弃,不再调用)
-- **06b_b2b_report.py**：run, build_b2b_report, _load_today, _build_a_table, _build_b_table, _build_quality_section, _fmt_iv, _fmt_skew, _fmt_pcr, _fmt_gex, _fmt_ratio, _wall_state_cn, _margin_cell, _sample_cell, _write_latest_with_guard, _read_latest_report_date, _shape_line
+- **06b_b2b_report.py**：run, build_b2b_report, _load_today, _build_a_section, _build_b_section, _build_quality_section, _fmt_iv, _fmt_skew, _fmt_pcr, _fmt_gex, _fmt_ratio, _wall_state_cn, _margin_cell, _sample_cell, _write_latest_with_guard, _read_latest_report_date, _shape_line
 - **06c_betting_card.py**：run, _write_card_status, _resolve_overlap_json, load_pair, load_overlap, load_index_names, idx_label, _as_float, tri_state, price_state, build_groups, cell_bet, cell_px, render, _other_info, _cls, _footnote
 - **06r_interpret_report.py**：run, build_verdict_block, build_stock_section, build_appendix, _verdict_a, build_long_history_section, build_long_history_pcr_section
 - **07_scorecard.py**：prepare, score_direction, score_wall, score_gex, score_momentum, score_share, score_margin, score_box_amp, score_box_life, summarize
@@ -766,10 +770,7 @@ _自动生成时间：2026-12-25 22:00:27_
 - python: 3.14.3
 - os: Windows 11
 - machine: AMD64
-- mem_total_gb: 63.6
-- mem_available_gb: 38.2
-- cpu_cores: 8
-- cpu_threads: 16
+- mem_total_gb: 需 pip install psutil
 
 
 <!-- AUTO_END -->

@@ -39,7 +39,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
-SCRIPT_VERSION = "0.6.1"
+SCRIPT_VERSION = "0.6.2"
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 # v0.1.2：快照运行时 SCRIPT_DIR.parent 会指向 releases/vX/，数据路径须指向真实项目根。
@@ -67,7 +67,10 @@ MODULE_INFO = {
         "data/features/pcr_long_history_current.parquet（04c 产出，缺失则观测节降级跳过）",
         "data/features/pcr_long_history_state.json（04c 记账，跨源偏差/截断等披露字段来源）",
     ],
-    "outputs": ["reports/interpret_{date}.md（内部归档）", "最新解读报告.md（根目录）"],
+    "outputs": [
+        "日报/期权观测系统/归档/interpret_{date}.md（内部归档，按日留存）",
+        "日报/期权观测系统/最新/最新解读报告.md（每次覆盖）",
+    ],
     "key_functions": ["run", "build_verdict_block", "build_stock_section",
                        "build_appendix", "_verdict_a", "build_long_history_section",
                        "build_long_history_pcr_section"],

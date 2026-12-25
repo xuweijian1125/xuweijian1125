@@ -56,7 +56,7 @@ from common.mechanism_state import (
 )
 from common.paths import get_reports_dir, get_latest_reports_dir
 
-SCRIPT_VERSION = "0.6.20"
+SCRIPT_VERSION = "0.6.21"
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 _PROJECT_ROOT_ENV = os.environ.get("OPTION_PROJECT_ROOT", "").strip()
@@ -77,8 +77,8 @@ MODULE_INFO = {
     "version": SCRIPT_VERSION,
     "inputs": ["data/features/features_pct_{date}.parquet", "data/features/features_today_{date}.parquet"],
     "outputs": [
-        "reports/daily_report_{date}.md（完整版归档）",
-        "最新日报.md（完整版，根目录，每次覆盖，有日期守卫）",
+        "日报/期权观测系统/归档/daily_report_{date}.md（完整版归档，按日留存）",
+        "日报/期权观测系统/最新/最新日报.md（完整版，每次覆盖，有日期守卫）",
     ],
     "key_functions": [
         "build_a_section", "build_b_section", "run",

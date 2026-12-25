@@ -255,13 +255,12 @@ def test_every_business_script_key_functions_extractable():
     assert not empty, f"以下脚本 key_functions 提取为空（列表值被丢弃）: {empty}"
 
 
-# 已登记的既有声明漂移（批次2 之前就存在，属批次4「MODULE_INFO 声明说谎」同类债务）。
-# ★strict 对账：本集合必须与实测缺失**完全相等**。批次4 修好 06b 后实测缺失会变
-# 为空集 ≠ 本集合 ⇒ 本用例失败，提醒把对应条目删掉；出现新漂移时也应修声明/源码
-# 而不是往这里加，从而让「声明与源码漂移」这件事始终被显式记账、不被静默吞掉。
-KNOWN_MISSING_DECLARATIONS: dict[str, set[str]] = {
-    "06b_b2b_report.py": {"_build_a_table", "_build_b_table"},
-}
+# 已登记的既有声明漂移。★strict 对账：本集合必须与实测缺失**完全相等**。
+# 批次4（2026-12-25）已修好原登记的 06b 幽灵声明（`_build_a_table`/`_build_b_table`
+# 源码从不存在，真名是 `_build_a_section`/`_build_b_section`），实测缺失随之归零，
+# 故此处清空。★出现新漂移时请修声明或源码，不要往这里加，从而让「声明与源码漂移」
+# 始终被显式记账、不被静默吞掉。
+KNOWN_MISSING_DECLARATIONS: dict[str, set[str]] = {}
 
 
 def test_key_function_declarations_match_source():

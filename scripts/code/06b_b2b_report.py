@@ -51,7 +51,7 @@ import numpy as np
 import pandas as pd
 from common.paths import get_reports_dir, get_latest_reports_dir
 
-SCRIPT_VERSION = "0.4.13"
+SCRIPT_VERSION = "0.4.14"
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 _PROJECT_ROOT_ENV = os.environ.get("OPTION_PROJECT_ROOT", "").strip()
@@ -69,12 +69,26 @@ MODULE_INFO = {
         "data/validation/structure_{date}.parquet（经 06_report._load_structure_map）",
     ],
     "outputs": [
-        "reports/b2b_report_{date}.md（B2B 版归档）",
-        "最新B2B日报.md（B2B 版，根目录，每次覆盖，有日期守卫）",
+        "日报/期权观测系统/归档/b2b_report_{date}.md（B2B 版归档，按日留存）",
+        "日报/期权观测系统/最新/最新B2B日报.md（B2B 版，每次覆盖，有日期守卫）",
+    ],
+    # ★条件产物单独登记，不进 outputs：pdf/png 依赖本机 Word、Pillow 在场，
+    #   缺库时脚本只提醒不阻断。而 postflight 按 outputs 里含 {date} 的归档
+    #   产物做存在性+字节硬判，条件产物进 outputs 会让没装 Word 的机器必然
+    #   误报发布失败。故此处只做如实声明，由 update_map 渲染进模块清单。
+    "optional_outputs": [
+        "日报/期权观测系统/归档/b2b_report_{date}.pdf（需本机 Word，缺则跳过）",
+        "日报/期权观测系统/归档/b2b_report_{date}.png（微信长图，需 Pillow）",
+        "日报/期权观测系统/归档/盘友圈文章_{date}.md",
+        "日报/期权观测系统/归档/异动榜卡片_{date}.png（需 Pillow）",
+        "日报/期权观测系统/最新/最新B2B日报.pdf（Word 在场时复制）",
+        "日报/期权观测系统/最新/最新B2B日报.png（Pillow 在场时复制）",
+        "日报/期权观测系统/最新/最新盘友圈文章稿.md",
+        "日报/期权观测系统/最新/最新异动榜卡片.png（Pillow 在场时复制）",
     ],
     "key_functions": [
         "run", "build_b2b_report", "_load_today",
-        "_build_a_table", "_build_b_table", "_build_quality_section",
+        "_build_a_section", "_build_b_section", "_build_quality_section",
         "_fmt_iv", "_fmt_skew", "_fmt_pcr", "_fmt_gex", "_fmt_ratio",
         "_wall_state_cn", "_margin_cell", "_sample_cell",
         "_write_latest_with_guard", "_read_latest_report_date",
