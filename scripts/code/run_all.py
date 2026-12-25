@@ -186,6 +186,50 @@ def _warn_rate(data_date):
         print(f"[提示] 利率状态检查未能执行（不影响主流程）: {type(e).__name__}: {e}")
 
 
+def _rate_gate(data_date):
+    """利率门禁（v1.4）：计算前的**致命**校验，返回 True=放行 / False=阻断。
+
+    与 _warn_rate 职责分离：_warn_rate 是「启动提醒」(非致命，吞异常)，
+    本函数是「计算前门禁」(致命，与原始数据完整性门禁同一句『宁停勿算错』)。
+    两者各自独立取值，互不影响。
+
+    设计依据：利率是所有 IV/Greeks 的定价输入，rf=0 会把 GEX 算成误导性数值，
+    故已过发布时间仍取不到真实利率必须停（而非像两融那样降级 NaN）。
+    但 not_published（未到发布时间）是设计内正常态，阻断会让每天早晨的日链
+    永久卡死，故只提示放行；risk_free v0.2.0 起缓存会在傍晚自动失效重取自愈。
+
+    判据全部复用规则层（get_rate_state / rate_label / fetch_class），不写死时间。
+    门禁自身取值异常 → 阻断（不能静默放行；下游 02 本就会调 get_rate_state，
+    提前在门禁暴露更清晰，与原始数据门禁『自身异常也 return 1』一致）。
+    """
+    try:
+        sys.path.insert(0, str(SCRIPT_DIR))
+        from common.risk_free import get_rate_state, rate_label, LABEL_REAL
+        # refresh=False：F1 自愈后，缓存若是窗口期内抓的 estimated 且已过发布时点，
+        # get_rate_state 内部会自动重取，这里无需强制刷新。
+        s = get_rate_state(data_date, refresh=False)
+        lab = rate_label(s)
+        fc = s.get("fetch_class", "fail")
+        if lab == LABEL_REAL:
+            print(f"[OK] 利率门禁通过：真实验证利率 {s.get('rate_used_pct', 0.0):.4f}% 可入模")
+            return True
+        if fc == "fail":
+            print(f"[停止] 利率门禁未通过：已过中债发布时间仍取不到真实利率"
+                  f"（status={s.get('status', '?')} fetch_class=fail）。")
+            print("       利率是所有 IV/Greeks 的定价输入，rf=0 会算出误导性 GEX，故本次不启动。")
+            print("       请重跑「下载两融.bat」或 python code/fetch_rates.py 补取后再运行；"
+                  "未执行任何计算。")
+            return False
+        # not_published 或无法判定：窗口期正常态，放行（_warn_rate 已给出详情提示）。
+        print(f"[提示] 利率门禁放行：当日利率尚未到发布时间"
+              f"（status={s.get('status', '?')} fetch_class={fc}），属窗口期正常等待；不阻断。")
+        return True
+    except Exception as e:
+        print(f"[停止] 利率门禁自身取值失败（{type(e).__name__}: {e}），"
+              f"无法确认利率是否可采信，本次不启动。")
+        return False
+
+
 def run_one_date(data_date, scripts, log_file):
     """跑一天：00→07，返回 (ok, results)。"""
     results = []
@@ -337,6 +381,12 @@ def main():
         # 门禁自身异常不能静默放行，但也不把主流程搞崩：如实报告并停止。
         print(f"[停止] 原始数据完整性检查未能执行（{type(e).__name__}: {e}），"
               f"无法确认数据是否算完，本次不启动。")
+        pause_if_interactive()
+        return 1
+
+    # 利率门禁（v1.4）：原始数据齐全后、计算前的最后一道致命闸。
+    # fail（已过发布时点仍取不到真实利率）→ 停止；not_published（窗口期）→ 放行。
+    if not _rate_gate(data_date):
         pause_if_interactive()
         return 1
 

@@ -1,4 +1,4 @@
-"""common/risk_free.py (v0.1.0) — 无风险利率抓取 + 同源交叉验证 + 口径标注。
+"""common/risk_free.py (v0.2.0) — 无风险利率抓取 + 同源交叉验证 + 口径标注。
 
 用户要求（2026-11-23）：
   每次一键运行 / 生成B2B日报时，抓取中债国债收益率曲线（财政部/中央结算公司）
@@ -33,6 +33,9 @@
   需重跑历史对照，属需用户决策的口径变更（见 switch_autopilot 分类）。
 - 抓取失败/超时一律降级为 estimated，不阻断日报。
 - 结果落盘 data/rates/risk_free_{date}.json，供日报与看板复用，避免重复请求。
+- v0.2.0（2026-12-25）：**缓存过期自愈**——非可采信态（estimated/unverified 因源缺失）
+  一旦过了该源发布时间即视同缓存失效，下次读取自动重取。根治「早晨抓到 estimated，
+  傍晚中债已发布却整天复用旧缓存致 rf_used=0」的窗口期缺陷。verified 态仍无条件复用。
 """
 
 from __future__ import annotations
@@ -43,7 +46,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-SCRIPT_VERSION = "0.1.0"
+SCRIPT_VERSION = "0.2.0"
 
 SCRIPT_DIR = Path(__file__).resolve().parent      # code/common
 # v0.2.2: 快照运行时（releases/vX/code/common/）parent.parent 会指向版本目录，
@@ -77,17 +80,17 @@ _UA = {"User-Agent": "Mozilla/5.0"}
 
 MODULE_INFO = {
     "name": "common/risk_free.py",
-    "version": "0.1.0",
+    "version": SCRIPT_VERSION,
     "inputs": ["中债国债收益率曲线接口", "中国货币网 Shibor 接口",
                "config/settings.json 的 pricing.risk_free_rate（兜底估算值）"],
     "outputs": ["data/rates/risk_free_{date}.json", "利率口径说明文本（供日报）"],
     "key_functions": ["get_rate_state", "fetch_chinabond", "fetch_shibor",
-                      "cross_validate", "format_rate_note"],
+                      "cross_validate", "format_rate_note", "rate_publish_expected"],
     "preserved_features": [
         "三态口径：estimated / unverified / verified，严格区分",
         "只读抓取，绝不自动改 pricing.risk_free_rate",
         "抓取失败降级 estimated，不阻断日报",
-        "结果落盘缓存，同日复用不重复请求",
+        "结果落盘缓存；verified 无条件复用，非可采信态过发布时点后自愈重取",
         "交叉验证用量级与利差合理性，不要求两源数值相等",
     ],
     "known_pitfalls": [
@@ -95,6 +98,8 @@ MODULE_INFO = {
         "中债接口返回嵌套数组 [[{seriesData:[[期限,收益率]]}]]，需逐层解包",
         "workTime 需 YYYY-MM-DD 格式，非 YYYYMMDD",
         "非交易日/当日未发布时接口可能返回空曲线，须降级不报错",
+        "缓存曾『存在即复用』不看状态，致早晨 estimated 缓存傍晚不自愈、rf_used=0；"
+        "v0.2.0 起由 _cache_reusable 按源发布时间判过期",
     ],
 }
 
@@ -222,6 +227,17 @@ def _rate_publish_expected(d8: str, source: str,
     return now >= due
 
 
+def rate_publish_expected(d8: str, source: str = "chinabond",
+                          now: Optional[datetime] = None) -> bool:
+    """公开出口：该数据日某源是否已过发布时间（应已发布）。
+
+    v0.2.0 新增。外部消费方（体检脚本、一键运行门禁）判断「窗口期是否已过」
+    一律走这里，**不得各自复制 17:00/11:00 常量**，避免判据分叉（单一真相源）。
+    内部实现仍复用 `_rate_publish_expected`，行为完全一致。
+    """
+    return _rate_publish_expected(d8, source, now)
+
+
 def _fetch_class(got: bool, d8: str, source: str,
                  now: Optional[datetime] = None) -> str:
     """抓取结果三分类：ok / not_published / fail（与两融同规范）。"""
@@ -239,16 +255,49 @@ def _estimated_rate() -> float:
         return 0.0
 
 
+def _cache_reusable(data_date: str, st: Dict[str, Any]) -> bool:
+    """缓存的利率状态是否可继续复用（v0.2.0 缓存自愈判据）。
+
+    只有「可采信态」或「重取也拿不到新结果的态」才复用；
+    「因某源缺失而降级、且该源现已过发布时间」的态一律失效重取，
+    根治『早晨 estimated 缓存傍晚不自愈致 rf_used=0』的窗口期缺陷。
+
+    分流（判据全部复用 _rate_publish_expected，不写死小时数）：
+      verified              → 复用（唯一可采信态）
+      两源齐但校验未过       → 复用（重取结果相同，不白打接口）
+      chinabond 缺（主源）   → 未过中债发布时点复用；已过 → 失效重取
+      shibor 缺（验证源）    → 未过货币网发布时点复用；已过 → 失效重取
+    """
+    status = st.get("status")
+    if status == "verified":
+        return True
+    if st.get("chinabond") and st.get("shibor"):
+        # 两源都取到了却非 verified（mismatch/量级校验未过）：重取结果不变。
+        return True
+    if st.get("chinabond") is None:
+        # 主源缺失：过了中债发布时点才有重取意义。
+        return not _rate_publish_expected(data_date, "chinabond")
+    if st.get("shibor") is None:
+        # 主源在、验证源缺失：过了货币网发布时点才有重取意义。
+        return not _rate_publish_expected(data_date, "shibor")
+    # 兜底：结构不明时保守复用，不因判据缺陷制造重复请求。
+    return True
+
+
 def get_rate_state(data_date: str, refresh: bool = False) -> Dict[str, Any]:
     """返回利率三态状态。同日缓存复用；任何失败降级 estimated。
 
     data_date: YYYYMMDD（业务数据日期）
+    v0.2.0：缓存命中改为「存在 **且** _cache_reusable 为真」才复用——
+    非可采信态过了发布时间自动失效重取，傍晚自愈，不必手动 refresh。
     """
     date_iso = f"{data_date[:4]}-{data_date[4:6]}-{data_date[6:]}"
     cache = RATE_DIR / f"risk_free_{data_date}.json"
     if cache.exists() and not refresh:
         try:
-            return json.loads(cache.read_text(encoding="utf-8"))
+            _cached = json.loads(cache.read_text(encoding="utf-8"))
+            if _cache_reusable(data_date, _cached):
+                return _cached
         except Exception:
             pass
 

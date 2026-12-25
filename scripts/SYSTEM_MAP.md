@@ -205,6 +205,11 @@
 
 格式：`[日期][脚本] 坑描述 → 预防措施`
 
+- [2026-12-25][tests] ★**夹具用直接赋值钉时间（`rf.datetime = _FakeDT`）会永久污染共享模块并泄漏到后续测试，制造出「代码缺陷」的假象**。`test_rate_window_gate.py` 的 `_freeze()` 没经 monkeypatch 注册 ⇒ 还原缺失，`test_get_rate_state_reuses_estimated_cache_before_publish` 把 `risk_free.datetime` 冻在 `2026-11-20 06:00` 并泄漏到后面的 `test_vrc_publish_expected_uses_rule_layer`，该测试调真实 `_publish_expected("20261120")` 拿到泄漏的清晨时刻 → 06:00 < 17:00 → 断言 `is True` 失败。→ **凡改共享模块属性（datetime/路径/环境变量）一律走 `monkeypatch.setattr`**，测试结束自动还原；★排查顺序仍是「先分清是代码缺陷还是断言/夹具缺陷」：本例失败信息指向生产函数返回值不对，真因却在三个测试之前的夹具泄漏。
+- [2026-12-25][common/risk_free] ★**缓存「存在即复用」不看状态，导致估算态一整天不自愈**——这才是「每日窗口期误报」的真根因，比「体检判据太严」深一层。原 `get_rate_state()` 只要当天 json 存在就直接返回：09:30 定时任务抓到 `estimated`（中债 17:00 才发布），18:09 用户跑一键运行时 02 读到的**仍是早晨那份 0.0**。实证：12-23/12-24/12-25 三个 json 的 `fetched_at` 全是 `2026-12-25 09:30:1x` 而 indicators mtime 是 18:09；历史日之所以 `verified`，只因它们的 json 是次日早晨**首次**生成（那时中债早已发布）⇒ **同一天里「当天」永远吃亏、「历史日」永远正常**。→ v0.2.0 新增 `_cache_reusable(data_date, st)`：`verified` 无条件复用、两源都到但 mismatch 复用（重取结果相同不白打接口）、单源缺则按 `_rate_publish_expected` 判过期。★**发布时点判据只写在 `risk_free` 一处**，新增公开出口 `rate_publish_expected()` 供 `run_all` 与体检委托，禁止外部复制 17:00/11:00 常量。
+- [2026-12-25][verify_rate_consistency] ★**用兜底值自证一致＝假通过**：`estimated` 日 json 的 `rate_used_pct` 也是 `0.0`，与产物 `rf_used=0.0` 比对必然「一致」，体检于是天天绿灯放行一个假利率。→ `status != "verified"` 时跳过数值比对。★另需注意**第四种场景**：F1 自愈生效后仍可能「用户傍晚没重跑日链、只跑体检」，此时 json 还是早晨的 `not_published`、indicators 仍 `rf=0`，只读 json 会误判窗口期正常放过 ⇒ 体检必须**交叉** json 的 `fetch_class` 与当前是否已过发布时点（已过点则提示重跑可自愈，属「用户没重跑」而非「系统故障」，不判失败）。
+- [2026-12-25][run_all] ★**只提醒不阻断的门禁等于没有门禁**。原 `_warn_rate()` 吞异常返回 None，违反「原始数据须 100% 完整、缺损即补、过时不可复得」红线。→ 新增独立 `_rate_gate(data_date)->bool`（v1.4）：`LABEL_REAL`→放行、`fetch_class=="fail"`→`[停止]`+补取指引+`return 1`、`not_published`/无法判定→提示放行、**except→False**（沿用原始数据门禁「自身异常不能静默放行」）。★**设计要点：`_warn_rate` 一个字都没改**——提醒与门禁职责分离，既有 4 项断言零改动全绿；不必为了阻断去重写一个「永不崩溃」的提醒函数。★只判最新 `data_date`、不遍历 `date_queue`，避免 `--all-pending` 因某历史日接口抖动整轮卡死。
+
 - [2026-12-25][postflight_check] ★**校验器自己不可信：`_find_target_version()` 用 `max(≠current)`，current 已是最高版时会选中一个更旧版本去校验并报绿灯**。实证：current=v0.3.47 时 postflight 输出「所有锚点都在 RC=0」，但它校验的是 **v0.3.46**，不是在役版本。→ 根因不是笔误，而是**同一段版本选择逻辑在 preflight（正确写法：只收 `key > cur_key` 再取 min）与 postflight 各写一份后漂移**。已把版本选择收敛到单一真相源 `auto_version.find_pending_release()`（严格大于 current 取最小、无则返回 `""` 绝不回落旧版），两个校验器都改为委托。★**看到校验器「通过」而与自己掌握的事实矛盾时，第一反应必须是怀疑校验器本身失效，而不是相信绿灯**。
 - [2026-12-25][preflight_check] ★**「只读预检」用 `exec(compile(source,...))` 加载 MODULE_INFO，真实触发导入期副作用**（`06_report.py:66` 顶层 `get_latest_reports_dir()` → `paths._ensure_dir` → mkdir）。★同文件 `_load_script_version` 的 docstring 明写「刻意不用 exec：执行整个模块会触发副作用」⇒ **同一份代码自相矛盾**。→ 改用 `auto_version.load_module_info_static()` 静态 AST 提取，绝不 exec。守护测试 `test_checker_never_execs_target_module`（AST 扫三脚本零 exec）+ `test_static_module_info_has_no_import_side_effect`（顶层写盘标记文件必须不存在）。
 - [2026-12-25][capture_baseline] ★**`_extract_anchors()` 用列表推导 `[a for a in ANCHORS if a in text]` 静默丢弃缺失项，锚点腐烂数月无人察觉**。清单 10 条实测基线只收录 **8 条**（`**天气解读**` 在 06 v0.5.0 已删该层、B区标题已扩写），而 `tests/` 对 `REPORT_ANCHORS`/`_extract_anchors` **零引用** = 腐烂的机制性原因。→ ①缺失锚点改为**打印告警**逐条列出；②清单收紧为「只收录无条件渲染的骨架锚点」，剔除条件性锚点（`**代理传导（未验证）**` 在 `if proxy_n>0` 内、`## 结构标签汇总` 在 `if df.empty: return` 那一支不 append），它们会在某天数据缺失时永久误报；③加 22 项守护测试锁每条锚点都能在源码找到字面量。★**带 BOM 的 .py（本仓 `capture_baseline.py`/`export_structure.py`）用 `utf-8` 读会把 BOM 留首字符致 `ast.parse` 抛 `U+FEFF` 被 except 吞成「无 MODULE_INFO」——解析仓库源码一律 `utf-8-sig`**。
@@ -411,7 +416,7 @@
 <!-- AUTO_START：以下由 update_map.py 自动生成，勿手动修改 -->
 
 
-_自动生成时间：2026-12-25 19:39:39_
+_自动生成时间：2026-12-25 20:28:13_
 
 ### 模块清单
 
@@ -753,10 +758,7 @@ _自动生成时间：2026-12-25 19:39:39_
 - python: 3.14.3
 - os: Windows 11
 - machine: AMD64
-- mem_total_gb: 63.6
-- mem_available_gb: 38.7
-- cpu_cores: 8
-- cpu_threads: 16
+- mem_total_gb: 需 pip install psutil
 
 
 <!-- AUTO_END -->

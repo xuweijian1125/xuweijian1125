@@ -5,6 +5,85 @@
 > 数据状态：短历史 34 个交易日（2026-11-09 起，最新 2026-12-24），6 标的；利率真实性 100%（34/34）；长历史观测层 IV 20150209→20261222（2883 交易日，asof 20261222）+ PCR 20150209→20261223（2884 交易日，asof 20261221/20261223 混合），均为冻结快照
 > 数据新鲜度由「下载两融.bat / 下载指数权重.bat / 09:30定时任务」负责；「一键运行.bat」只消费缓存出报告
 
+## 批次1-P1：利率「窗口期」根治（缓存自愈 + 体检三态 + 一键运行阻断门禁）（2026-12-25）
+
+来源：批次1-P0 收口时暴露的**第 4 个独立缺陷**——利率「每日窗口期」系统性误报（中债曲线傍晚才发布，而体检拿当天硬校验；且 `settings.json` 的 `risk_free_rate=0.0` 使估算兜底恒为 0）。用户批准本批并要求一并解决。
+
+**本批不烧 current 版本号**（仍 v0.3.47）。`run_all.py` 是工具脚本（无数字前缀、无 `SCRIPT_VERSION`），走「直接编辑 + `cp -p` 同步 `releases/<current>/code/`」旁路；`common/risk_free.py` 虽有 `SCRIPT_VERSION`，但 `auto_version.py:157` 只 `glob("*.py")`（不含 `common/`）⇒ 不被自动递增，手动升 **0.1.0 → 0.2.0** 并 `cp -p`（它仍受双目录 `rglob` 检查覆盖，漏同步体检必红）；`tests/` 不在 `releases/` 下，直接改。
+
+### 一、真正的根因比「体检判据太严」深一层
+
+原以为病灶只是体检拿「最新数据日」硬校验中债 17:00 发布时点。实测发现**真正根因是估算态缓存一整天不自愈**：
+
+`get_rate_state()` 原逻辑为「当天 json 存在即返回」，**完全不看状态**。于是：
+
+| 时刻 | 发生了什么 | json 状态 |
+| --- | --- | --- |
+| 09:30 定时任务 | 抓利率，中债曲线尚未发布（17:00 才出） | `estimated`，`rate_used_pct=0.0` |
+| 18:09 用户跑一键运行 | 02 读缓存 → 拿到的**仍是早晨那份 0.0** | 不变（不重取） |
+| 之后跑体检 | 产物 `rf_used=0.0` 与 json 比对「一致」→ 但利率确实是假的 | 不变 |
+
+实证：12-23/12-24/12-25 三个 json 的 `fetched_at` 全是 `2026-12-25 09:30:1x`，而 `indicators_2026-12-25.parquet` 的 mtime 是 `18:09`。12-23/12-24 之所以显示 `verified`，只因为它们的 json 是 12-25 早晨**首次**生成（那时中债早已发布）⇒ **同一天里「当天」永远吃亏、「历史日」永远正常**，这正是「每日窗口期误报」的机制。
+
+### 二、判据早已存在，只是没人用（本批零新造）
+
+`common/risk_free.py` 里已有 `_rate_publish_expected(d8, source, now=None)`（chinabond 当日 **17:00**、shibor 当日 **11:00**，解析失败保守 `return True`）与 `_fetch_class(got,d8,source,now=None)`（三分类 `ok`/`not_published`/`fail`，与两融同规范），但**均为私有、无公开出口**，`run_all` 与体检脚本无从复用，只能各自复制常量或干脆不判。
+
+⇒ 本批唯一新增的公开出口是 `rate_publish_expected(d8, source="chinabond", now=None)`（一行委托）。两个私有函数的签名与行为**一律不动**（`tests/test_risk_free.py:139-160` 直调它们并传 `now`）。**窗口期判据从此只在 `risk_free` 一处**，外部消费方走公开出口而非复制 17:00/11:00 常量，落实「单一真相源」。
+
+### 三、三处改动
+
+**F1 · `common/risk_free.py` 0.1.0 → 0.2.0：缓存按状态与发布时点判过期**
+
+新增 `_cache_reusable(data_date, st)`，替换原来的「存在即复用」：
+
+| 缓存状态 | 判据 | 结果 |
+| --- | --- | --- |
+| `status == "verified"` | 唯一可采信态 | 无条件复用（保住既有 `test_cache_reused`） |
+| 两源都取到却非 verified | mismatch 重取结果相同 | 复用（不白打接口） |
+| `chinabond is None` | `not _rate_publish_expected(d8,"chinabond")` | 未到点复用 / **已过点失效重取** |
+| `shibor is None` | `not _rate_publish_expected(d8,"shibor")` | 同上 |
+| 结构不明 | 保守 | 复用 |
+
+⇒ 傍晚重跑日链时，早晨的 `estimated` 缓存自动过期并重取，`02_compute_indicators.py` **零改动即自愈**（它本来就有 `rate_label(_st)==LABEL_REAL` 才写 `RISK_FREE_RATE` 的分支，见 `:517-536`）。
+
+`MODULE_INFO` 同步：`"version"` 从字面量 `"0.1.0"` 改为 `SCRIPT_VERSION` 引用形式（`auto_version.load_module_info_static` 支持 `ast.Name` 回溯顶层常量，实测解析出 `0.2.0`）——**顺带消除了批次4 清单里「risk_free.py MODULE_INFO.version 是字面量」这一项**。
+
+实测：`risk_free_20261225.json` 已从 `estimated/0.0` 自愈为 `status=verified`、`rate_used_pct=1.0499`、`fetch_class=ok`、`fetched_at="2026-12-25 20:05:46"`。
+
+**F2 · `tests/verify_rate_consistency.py` 0.1.0 → 0.2.0：区分「未到发布时间」与「已过发布时间仍缺」**
+
+- 新增 `_load_rate_json()` 读当日 json、`_publish_expected()` 委托规则层（导入失败保守 `return True` = 偏向报失败，不静默放行）。
+- `rf_used=0.0` 时分流：**已过发布时点 → fails**（真缺失，指引重跑日链或 `python code/fetch_rates.py` 补取）；**未到发布时点 → warns**（窗口期正常等待，傍晚重跑即自愈，非故障）。
+- 修掉一处**假通过**：`estimated` 日 json 的 `rate_used_pct` 也是 0.0，与产物 `rf_used=0.0` 比对必然「一致」= **用兜底值自证一致**。⇒ `status != "verified"` 时跳过数值比对（`fetch_class=="not_published"` 且已过点则提示可自愈）。
+- 结论段新增 warns 分支：`总体: 通过（N 项提示，无阻断问题）` + `return 0`（遵循「凡打印『总体:』的分支写完立即确认是否 return」）。
+
+★**为何仍需时间判据、不能只读 json 的 `fetch_class`**：F1 生效后三条主路径自洽，但存在第四种——**用户傍晚没重跑日链、只跑体检**，此时 json 仍是早晨的 `not_published`、indicators 仍 `rf=0`。只读 json 会误判「窗口期正常」放过。故体检须交叉：json 说 `not_published` 但现已过点 → **提示重跑可自愈（不判失败）**，因为这是「用户没重跑」而非「系统故障」。
+
+**F3 · `run_all.py` 新增 `_rate_gate(data_date)` 致命门禁（门禁注释标 v1.4）**
+
+原 `_warn_rate()` 只提醒不阻断，违反用户确立的「原始数据须 100% 完整、缺损即补、过时不可复得」红线。
+
+★**设计决策：`_warn_rate` 完全不改**（纯提醒、吞异常、返回 None），另加独立 `_rate_gate` 返回 bool 作致命门禁。职责分离 ⇒ `tests/test_run_all_rate_warn.py` 4 项断言**零改动**（实测全绿），不必为了阻断去重写一个「永不崩溃」的提醒函数。
+
+分流：`rate_label==LABEL_REAL` → True；`fetch_class=="fail"` → 打印 `[停止]` + 补取指引 + **False**（并说明「利率是所有 IV/Greeks 的定价输入，rf=0 会算出误导性 GEX」）；其余（`not_published`/无法判定）→ 提示 + True（窗口期正常等待，不阻断）；**except → False**（沿用原始数据门禁「自身异常不能静默放行」）。接入点在 `main()` 原始数据门禁之后、`all_results = []` 之前，`return 1` + `pause_if_interactive()`。
+
+★只判 `data_date`（最新日），不遍历 `date_queue`——避免 `--all-pending` 因某一历史日接口抖动整轮卡死。
+
+### 四、验证
+
+- 新建 `tests/test_rate_window_gate.py` **18 项**守护测试（F1 缓存五态 + 端到端自愈/复用 + 公开出口委托；F2 窗口期分流 + 假通过修复；F3 四态门禁 + `_warn_rate` 不变量）。
+- 功能测试 **813 → 831 项**，一键体检 **7/9 → 9/9 全绿**。
+- 端到端取证：重跑 `02_compute_indicators.py --date 20261225` → 日志 `利率口径: real r=1.0499%`、产物 `rf_used=0.0105`、`rf_label=real`（746 行）；`verify_rate_consistency.py` **RC=0**，正确显示「已过发布时点=True｜利率状态=verified」。
+- 基线重捕 RC=0（`run_all.py: 13 函数`，含新增 `_rate_gate`；锚点 11 个）；双目录 md5 一致（`risk_free.py` `10d1aae2…`、`run_all.py` `c2880eda…`）。
+
+### 五、本批刻意不动的东西
+
+- **`config/settings.json` 的 `pricing.risk_free_rate = 0.0` 不改**——`risk_free.py` docstring 明写这属需用户决策的口径变更，会改变 GEX 并需重跑历史对照。估算兜底恒为 0 是既有设计，本批只保证「能拿到真实值时绝不留在兜底」。
+- `_rate_publish_expected` / `_fetch_class` 两个私有函数签名与行为零改动。
+
+---
+
 ## 批次1-P0：校验器自身不可信三缺陷根治（2026-12-25，工具脚本，不涉及版本号）
 
 来源：用户「全量扫描下目前系统还有什么环节有缺失上下游没有闭环和产物无消费的地方，然后汇总之后再进行问题排序按照顺序依次批准执行」→ 扫描产出批次表，批次1-P0 为最高优先级。
