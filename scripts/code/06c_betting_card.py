@@ -55,7 +55,7 @@ from typing import List, Optional, Tuple
 
 import pandas as pd
 
-SCRIPT_VERSION = "0.1.0"
+SCRIPT_VERSION = "0.1.1"
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -122,7 +122,7 @@ MODULE_INFO = {
     ],
     "key_functions": [
         "run", "_resolve_overlap_json", "load_pair", "load_overlap",
-        "load_index_names", "idx_label", "tri_state", "price_state",
+        "load_index_names", "idx_label", "_as_float", "tri_state", "price_state",
         "build_groups", "cell_bet", "cell_px", "render",
         "_other_info", "_cls", "_footnote",
     ],
@@ -131,9 +131,11 @@ MODULE_INFO = {
         "组主＝有期权映射的宽基指数基金、成员＝行业指数基金，按实测覆盖率归组",
         "下跌恐慌押注＝近月虚值认沽 IV（绿系）、上涨押注＝近月虚值认购 IV（红系）",
         "三态箭头（变贵↑/变便宜↓/死区内白字无箭头），现货与份额 A股红涨绿跌",
-        "缺数据一律显示破折号，绝不用 0 占位",
+        "当日缺数据一律显示破折号，绝不用 0 占位",
+        "当日有值而对照日缺＝「无对照」白字水平读数，不判涨跌也不上色（不伪造方向）",
         "全链 fail-soft：缺依赖只打印[跳过]并 return 0，不中断日链",
-        "脚注披露分组口径、数据来源与缺口、各组规模、宽基互相关说明、不适用声明",
+        "脚注披露分组口径、数据来源与缺口、各组规模、宽基互相关说明、"
+        "「无对照」与「—」的区别、不适用声明",
     ],
     "known_pitfalls": [
         "严禁加入方向/看多/看空/崩溃价/安全垫/买卖/抄底等含投资建议语义的词",
@@ -145,6 +147,13 @@ MODULE_INFO = {
         "v0.1.0(批5): 由工作区原型正式化；脚注样本天数与行业指数只数改为动态实测，"
         "原写死的「33 个交易日」「14 只行业指数」在数据刷新后即为事实漂移",
         "刻意不进 run_backfill.SCRIPT_ORDER：三处测试锁死该清单（10 项/06 家族三项）",
+        "v0.1.1(批7): tri_state 新增 solo 态。★给 tri_state 加任何新状态，必须同步"
+        "四处消费者 ARROW / cell_bet / cell_px / _cls——后两处是字典下标取值，"
+        "漏一个即 KeyError，而 run() 是 fail-soft，结果是整张卡静默不生成",
+        "solo 一律白字、禁止上 put-*/call-*/px-* 涨跌色：颜色在本卡编码的是"
+        "「比昨日贵／便宜」，无对照时上色＝凭空造方向，与「不伪造」原则冲突",
+        "solo 与 na 的分界只看**当日**有没有值：当日缺即 na（哪怕对照日有值），"
+        "绝不能因为对照日有值就反推出一个当日读数",
     ],
 }
 
@@ -231,19 +240,38 @@ def idx_label(code: str, names: dict) -> str:
 
 # ---------------------------------------------------------------- 三态
 
+def _as_float(v):
+    """把值转成 float；None／NaN／不可解析一律返回 None（＝真没有该读数）。"""
+    if v is None:
+        return None
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    if pd.isna(f):
+        return None
+    return f
+
 def tri_state(cur, prev, dead=DEAD_ZONE):
-    """返回（显示文本、状态），状态取值：升、降、平、无数据。
+    """返回（显示文本、状态），状态取值：升、降、平、无对照、无数据。
 
     语义：**变贵／上涨＝升、变便宜／下跌＝降、不上不下＝平**。
+
+    ★两种缺数据必须分开（v0.1.1 批7）：
+    - **当日**就没读数 → "na"，显示「—」（真无数据，绝不伪造）；
+    - 当日有读数、只是**对照日**缺 → "solo"，照常给出当日水平读数。
+
+    原先两者一律归 "na"，把当日真实读数一起丢掉了：到期日当天近月合约全部
+    到期、近月桶被 03 的到期日闸主动跳过，于是次日解读卡的两列押注整片空白
+    ——明明当日有值（实测 20261224 有 6 只标的、510050 认沽 IV 0.13387），
+    读者却什么也看不到，每月白丢信息。
     """
-    if cur is None or prev is None:
+    c = _as_float(cur)
+    if c is None:
         return "—", "na"
-    try:
-        c, p = float(cur), float(prev)
-    except (TypeError, ValueError):
-        return "—", "na"
-    if pd.isna(c) or pd.isna(p):
-        return "—", "na"
+    p = _as_float(prev)
+    if p is None:
+        return f"{c:.4f}", "solo"
     if p == 0:
         return f"{c:.4f}", "flat"
     rel = (c - p) / abs(p)
@@ -271,7 +299,7 @@ def price_state(chg):
     return f"{v:+.2f}%", "flat"
 
 
-ARROW = {"up": "↑", "down": "↓", "flat": "", "na": ""}
+ARROW = {"up": "↑", "down": "↓", "flat": "", "solo": "", "na": ""}
 
 
 # ---------------------------------------------------------------- 分组
@@ -409,20 +437,33 @@ summary:hover{color:#b6bfcc}
 
 
 def cell_bet(cur_v, prev_v, side):
-    """押注单元格：数字 + 三态箭头 + 颜色。side 取值「认沽」或「认购」样式前缀。"""
+    """押注单元格：数字 + 三态箭头 + 颜色。side 取值「认沽」或「认购」样式前缀。
+
+    ★"solo"（当日有值、对照日缺）走白字＋「无对照」小标：本卡颜色编码的是
+    「比昨日贵／便宜」，无对照时该比较不成立，上红绿色等于凭空造出一个方向。
+    """
     txt, st = tri_state(cur_v, prev_v)
     if st == "na":
         return f'<td class="num na">{txt}</td>'
+    if st == "solo":
+        return (f'<td class="num flat">{txt}'
+                f'<span class="sub"> 无对照</span></td>')
     cls = "flat" if st == "flat" else f"{side}-{st}"
     return (f'<td class="num {cls}">{txt}'
             f'<span class="ar">{ARROW[st]}</span></td>')
 
 
 def cell_px(v, st, fmt):
-    """现货现价／份额单元格：数字 + 涨跌箭头 + 红绿白配色。"""
+    """现货现价／份额单元格：数字 + 涨跌箭头 + 红绿白配色。
+
+    ★"solo" 与持平同色（白）且无箭头——现价配色编码涨跌，无对照时不成立。
+    这里的 st 可能来自 price_state（无 solo）也可能来自 tri_state（有 solo），
+    字典必须覆盖全部状态，漏一个即 KeyError 让整张卡 fail-soft 跳过。
+    """
     if st == "na":
         return f'<td class="num na">{v}</td>'
-    cls = {"up": "px-up", "down": "px-down", "flat": "px-flat"}[st]
+    cls = {"up": "px-up", "down": "px-down", "flat": "px-flat",
+           "solo": "px-flat"}[st]
     return (f'<td class="num {cls}">{fmt(v)}'
             f'<span class="ar">{ARROW[st]}</span></td>')
 
@@ -551,7 +592,11 @@ def render(cur, prev, date, prev_date, ov_payload, idx_names, n_days):
 
 
 def _other_info(r, p, has_opt):
-    """其它信息按价值依次后排（折叠，不铺开）。指标名一律中文。"""
+    """其它信息按价值依次后排（折叠，不铺开）。指标名一律中文。
+
+    ★"solo"（当日有值、对照日缺）在折叠区也必须标注：该区的持平态同样是
+    白字无箭头，不标就会与「持平」混为一谈，读者会误以为数值没变化。
+    """
     def n(v, f="{:.4f}", na="—"):
         """数值格式化：空值或异常统一显示破折号。"""
         try:
@@ -561,6 +606,10 @@ def _other_info(r, p, has_opt):
         except (TypeError, ValueError):
             return na
 
+    def mk(st):
+        """无对照标注：仅 solo 态追加，其余返回空串。"""
+        return '<span class="sub">（无对照）</span>' if st == "solo" else ""
+
     parts = []
     # 价值序：①偏度（尾部焦虑）②认沽认购比（方向押注）③伽马敞口／墙位（结构脆弱）
     #         ④隐含波动率水平与隐含已实现之比（波动率温度）⑤期限结构（时间压力）⑥流动性
@@ -568,12 +617,14 @@ def _other_info(r, p, has_opt):
         sk = r.get("near_skew")
         sk_p = p.get("near_skew") if p is not None else None
         sk_t, sk_s = tri_state(sk, sk_p)
-        parts.append(f'<span>近月偏度 <b class="{_cls(sk_s)}">{sk_t}{ARROW[sk_s]}</b></span>')
+        parts.append(f'<span>近月偏度 <b class="{_cls(sk_s)}">'
+                     f'{sk_t}{ARROW[sk_s]}</b>{mk(sk_s)}</span>')
 
         for lbl, f in (("持仓认沽认购比", "near_pcr"), ("成交认沽认购比", "near_pcr_vol")):
             v, vv = r.get(f), (p.get(f) if p is not None else None)
             t, s = tri_state(v, vv)
-            parts.append(f'<span>{lbl} <b class="{_cls(s)}">{t}{ARROW[s]}</b></span>')
+            parts.append(f'<span>{lbl} <b class="{_cls(s)}">'
+                         f'{t}{ARROW[s]}</b>{mk(s)}</span>')
 
         gex = r.get("near_gex")
         gex_txt = n(gex, "{:.2e}")
@@ -612,8 +663,12 @@ def _other_info(r, p, has_opt):
 
 
 def _cls(st):
-    """折叠区内数值的配色：一律白字（持平语义），无数据用灰色。"""
-    return {"up": "flat", "down": "flat", "flat": "flat", "na": "na"}[st]
+    """折叠区内数值的配色：一律白字（持平语义），无数据用灰色。
+
+    ★必须覆盖 tri_state 的全部状态（含 solo），漏一个即 KeyError。
+    """
+    return {"up": "flat", "down": "flat", "flat": "flat",
+            "solo": "flat", "na": "na"}[st]
 
 
 def _footnote(ov_payload, groups, idx_names, n_days):
@@ -662,6 +717,14 @@ def _footnote(ov_payload, groups, idx_names, n_days):
     L.append("宽基与宽基之间同样存在成分重叠（例如上证50指数成分全部落在沪深300指数内、"
              "创业板指数与中证500指数有交集），但这属于宽基之间的包含关系，"
              "<b>不是本卡的分组依据</b>，故不在分组中展示。<br>")
+    L.append("<br>")
+
+    L.append("<b>「无对照」与「—」的区别</b><br>")
+    L.append("标 <b>无对照</b> 的格子＝<b>当日读数真实存在，只是前一交易日没有该字段</b>，"
+             "故只给当日水平、不判「比昨日贵／便宜」，也不上涨跌色。"
+             "最常见成因是<b>到期日</b>：近月合约当日全部到期，近月桶被到期日闸"
+             "（剩余期限中位数 &lt;0.005 年）主动跳过，次日便无对照可比。<br>"
+             "而 <b>—</b> 表示<b>当日就没有该读数</b>，两者不可混同。<br>")
     L.append("<br>")
 
     L.append("<b>不适用声明</b><br>")

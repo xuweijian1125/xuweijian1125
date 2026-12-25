@@ -174,7 +174,7 @@
 - 配置缺失/损坏时回退模块常量，行为与三期一致，不阻断。
 - 06/07 切换默认关闭；只有手动把 `display.use_direction_v2` 或 `scorecard.use_gex_std_v2` 改为 `true` 才切换展示/评分列。
 - 04 交易日历重采样**本期不做**，只保留 `span_5d_days/span_20d_days` 诊断列；后续若要改，先看诊断列分布再决定。
-- `00_validate.py` 的 `manifest` 新增 `config_loaded` 字段，便于确认配置是否读到。
+- `00_validate.py` 的 `manifest` 新增 `config_loaded` 字段，便于确认配置是否读到。 ★勘误（2026-12-25 批6-2 实测）：该字段**从未实现**——全项目 grep `config_loaded` 零命中，00_validate 的 manifest 里没有这个键。此条为四期计划的未落地项，勿据此排查「配置有没有读到」。
 - 07 的 `detail_gex` sheet 新增 `gex_col` 列，标明本次用 `gex_std` 还是 `gex_std_v2`。
 
 #### 四期已知坑追加
