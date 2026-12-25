@@ -5,6 +5,53 @@
 > 数据状态：短历史 34 个交易日（2026-11-09 起，最新 2026-12-24），6 标的；利率真实性 100%（34/34）；长历史观测层 IV 20150209→20261222（2883 交易日，asof 20261222）+ PCR 20150209→20261223（2884 交易日，asof 20261221/20261223 混合），均为冻结快照
 > 数据新鲜度由「下载两融.bat / 下载指数权重.bat / 09:30定时任务」负责；「一键运行.bat」只消费缓存出报告
 
+## 批次2：工具脚本单一真相源归一（清单动态发现 + 项目根认 env + exec 清零）（2026-12-25）
+
+来源：批次1-P0 修 `capture_baseline.py` 白名单漏检时暴露的**同类缺陷在 `export_structure.py` 完全没修**，以及 `update_map.py`/`export_structure.py` 用 `SCRIPT_DIR.parent` 当项目根导致 SYSTEM_MAP 两份分叉。用户「批次2。。。批N一起批准执行」。
+
+**本批不烧 current 版本号**（仍 v0.3.47）。四个改动文件全部走「直接编辑 + `cp -p` 同步 `releases/v0.3.47/code/`」：`export_structure.py`/`update_map.py`/`auto_version.py` 是无数字前缀的工具脚本；`common/paths.py` 有 `SCRIPT_VERSION` 但不被 `auto_version.py:157` 的 `glob("*.py")` 递增，仍受双目录 `rglob` 覆盖 ⇒ 改完必须 `cp -p`。`tests/` 直接改。
+
+### 一、清单硬编码：两个消费方各写一份，一份已修一份没修
+
+批次1-P0 把 `capture_baseline.py:26-30` 的硬编码 10 项 `BUSINESS_SCRIPTS` 改成动态发现（纳入 10→15），但 **`export_structure.py:26-30` 的同名同内容列表一个字没动**——预检从此覆盖 06c，而导出的 `02_项目结构.md`/`03_关键函数.md` 仍漏掉 `04b`/`04c`/`06b`/`06c`/`06r` 五个脚本。这正是「判定逻辑复制两份后必然漂移」的实证：同一个缺陷修了一半。
+
+- **F1 `export_structure.py` 清单动态化**：删除 `import types`，硬编码列表改为 `_VERSIONED_EXTRA_SCRIPTS = ["run_all.py", "update_map.py"]` + `_discover_scripts(code_dir)`，与 `capture_baseline.py:42-48` **逐字同源**（`[p.name for p in sorted(code_dir.glob("*.py")) if is_business_script(p)]` 再 append 存在的 extra）。守护测试 `test_both_consumers_share_single_source_of_judgment` 同时禁止任一消费方自己复制 `\d\d[a-z]?` 正则。
+- **实测**：纳入脚本 **10 → 15**；`02_项目结构.md` 983 → **1460 行**、脚本小节 11 → 16；`03_关键函数.md` 3300 → **5707 行**、函数小节 **71 → 126**；五个漏检脚本改前命中均为 **0**。
+
+### 二、★静态提取器丢列表值：委托前差点用一个静默降级换另一个
+
+`_load_module_info` 从 `exec` 改为委托 `auto_version.load_module_info_static` 时，发现该静态提取器**原只捕获标量**——`key_functions`/`outputs`/`anchors_a`/`anchors_b`/`anchors_global`/`preserved_features`/`known_pitfalls` 等**列表值被整体丢弃**。直接委托会让 `03_关键函数.md` 渲染成空文件（改前 3300 行/71 小节），等于把「exec 有副作用」换成「文档静默变空」。
+
+- **F2 `auto_version.py` 补字面量解析**：新增 `_UNRESOLVED = object()` + `_resolve_literal(node, consts)`（`Constant` 直取／`Name` 回溯顶层常量／`List`·`Tuple` 全元素可解析才逐项解析／含函数调用与推导式一律 `_UNRESOLVED`），主循环改为 `val = _resolve_literal(v, consts); if val is not _UNRESOLVED: info[k.value] = val`。⇒ **preflight / postflight / capture_baseline / export_structure / update_map 五方同时受益**。
+- ★**委托无损已实测**：对全部 **13 个业务脚本 × 10 个字段**逐项比对 exec vs 静态提取 ⇒ `scripts_with_diff=0`。原 docstring 顾虑的「`@dataclass` + `from __future__ import annotations` 会崩」在静态提取下不成立（根本不执行模块）。
+- ★**既有断言锁的正是旧缺陷**：`test_report_anchors.py:281` 原写 `assert "outputs" not in info`，改为 `assert info["outputs"] == ["a", "b"]`。
+
+### 三、项目根认 env：消除 SYSTEM_MAP 两份分叉
+
+`update_map.py`/`export_structure.py` 原用 `SCRIPT_DIR.parent` 当项目根 ⇒ 从 `releases/v0.3.47/code/` 运行会在**版本副本里**新建第二份 `SYSTEM_MAP.md` 与 `工作区/`，而**分叉那份永远不会被体检发现**（双目录一致性只比 `.py`，不比 `.md`）。实证残留：`releases/v0.3.47/SYSTEM_MAP.md`（77447 bytes、与真实根差 40 行）。
+
+- **F3 `common/paths.py` 新增 `get_project_root()`**：① env `OPTION_PROJECT_ROOT` **且通过判据**才采信，否则沿其 parents 向上探测 ② `PROJECT_ROOT` 本身及其 parents ③ 兜底 `PROJECT_ROOT`。判据 `_is_project_root(p)` = `(p/"code").is_dir() and (p/"releases"/"current.txt").is_file()`——★**双条件必需**：`releases/<版本>/` 下同样有 `code/`，单看 `code/` 会把副本根误判为项目根；副本根下没有 `releases/current.txt`。刻意不抛异常、不建目录（会被工具脚本模块顶层调用）。
+- **F4 两个工具脚本改为委托** `get_project_root()`（★须把 `PROJECT_ROOT`/`RELEASES_DIR`/`CURRENT_FILE`/`WORKSPACE_DIR` 四个常量移到 `sys.path.insert` + import 之后，否则 NameError）。
+- **实测三场景**：①从副本跑 `update_map.py --check` ⇒ 副本 `SYSTEM_MAP.md` md5 `02590275…` **未变动**；②`PROJECT_ROOT`/`MAP_FILE` 均回到真实根，而 `SCRIPT_DIR` 仍是副本 code 目录（扫描面正确）；③`OPTION_PROJECT_ROOT` 误设为副本根也能纠正回真实根。★`--check` 报「需更新」属既有正常行为（自动区首行含时间戳），剔除该行后差异 **0 行**。
+
+### 四、exec 探测清零（全仓第 4 处）
+
+`update_map.py` 的 `load_module_info` 是全仓最后一处 `exec(compile(...))` 读 MODULE_INFO。改为委托静态提取，★**读不到时返回 `None` 而非 `{}`** 以保持调用方 `if info:` 的既有跳过语义，并在 None 分支保留 `[警告]` 打印。⇒ `grep "exec(compile|exec(code|exec(source)" code/` → **No matches**。
+
+### 五、守护测试与既有债务
+
+新建 `tests/test_structure_export_dynamic.py`（**23 项全绿**），四组：A 清单动态发现｜B 静态提取不丢列表值｜C 项目根认 env＋向上探测｜D exec 探测清零。★helper `_bound_names(path)` 必须收 **import 别名**（`ast.Import`/`ast.ImportFrom` 的 `asname`），`_strip_annotation()` 剥离声明里的括号注释（`re.split` 的 `maxsplit` 须用关键字传参）。
+
+★**顺带暴露既有债务（非本批引入，归批次4）**：`key_functions` 声明与源码漂移三类——①**import 别名（合法）**：`06_report.py:49-53` 把 common 层函数重命名后写进声明；②**声明带人类注释（合法）**：`06_report.py:92` 声明 `weather_commentary(已废弃,不再调用)`，源码 `:607` 真实存在；③★**真漂移**：`06b_b2b_report.py:77` 声明 `_build_a_table`/`_build_b_table`，源码无 def 也无调用。处置＝拆成两条用例：`test_every_business_script_key_functions_extractable`（核心硬闸：列表值必须提取非空）＋ `test_key_function_declarations_match_source`（**strict 对账**，漂移显式登记在 `KNOWN_MISSING_DECLARATIONS`，断言实测缺失 == 已登记 ⇒ 批次4 修好后用例失败提醒删条目，防止登记集合沦为永久豁免名单）。
+
+### 六、验证取证
+
+四文件 `cp -p` 同步后 md5 逐一一致（`update_map.py` `02c7d5d7…`／`common/paths.py` `5c328be0…`／`auto_version.py` `197ebf99…`／`export_structure.py` `111689f7…`）；★`export_structure.py` 与 `capture_baseline.py` 是**全仓仅两个带 BOM 的 .py**，实测 Edit 工具不破坏 BOM（`BOM_preserved: True`），解析一律 `utf-8-sig`；**功能测试 831 → 854 项全绿**；基线重捕 RC=0（15 脚本、锚点 11 条）；**一键体检 9/9**。
+
+**本批不做（后续批次）**：批次3＝批8-C 主体（postflight 扩围覆盖 06b/06c/06r + 产物非空校验）｜批次4＝MODULE_INFO outputs 路径说谎、06c 脚注固化、★`06b` 的 `_build_a_table`/`_build_b_table` 幽灵声明｜批次5＝`06c.run()` 补「磁盘字节 ≥ 账本字节 且 ≥ MIN_HTML_BYTES」校验、`contract_map` 停 `20261209` 核查。
+
+---
+
 ## 批次1-P1：利率「窗口期」根治（缓存自愈 + 体检三态 + 一键运行阻断门禁）（2026-12-25）
 
 来源：批次1-P0 收口时暴露的**第 4 个独立缺陷**——利率「每日窗口期」系统性误报（中债曲线傍晚才发布，而体检拿当天硬校验；且 `settings.json` 的 `risk_free_rate=0.0` 使估算兜底恒为 0）。用户批准本批并要求一并解决。

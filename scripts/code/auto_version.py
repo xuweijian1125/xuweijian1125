@@ -18,7 +18,7 @@ from __future__ import annotations
 import ast
 import re
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 # 只处理业务脚本（00/02/03/...），工具脚本不参与版本管理
 _BUSINESS_PATTERN = re.compile(r"^\d\d[a-z]?_.*\.py$")
@@ -220,6 +220,33 @@ def top_level_constants(tree: ast.Module) -> dict:
     return consts
 
 
+_UNRESOLVED = object()
+
+
+def _resolve_literal(node: ast.AST, consts: dict) -> Any:
+    """把 MODULE_INFO 的值节点解析为字面量；解析不了返回 _UNRESOLVED。绝不 exec。
+
+    Constant 直取；Name 回溯顶层常量；List/Tuple 若元素全部可解析则逐项解析。
+    ★key_functions / outputs / known_pitfalls / preserved_features 都是纯字符串
+    列表，旧版只取标量会把它们整体丢掉 —— 对 export_structure 渲染
+    03_关键函数.md 而言等于又一处静默降级（拿不到 key_functions 就渲染空文件）。
+    含函数调用、推导式等不可静态求值的节点一律判为未解析，保持「不 exec」原则。
+    """
+    if isinstance(node, ast.Constant):
+        return node.value
+    if isinstance(node, ast.Name):
+        return consts.get(node.id, _UNRESOLVED)
+    if isinstance(node, (ast.List, ast.Tuple)):
+        out = []
+        for elt in node.elts:
+            val = _resolve_literal(elt, consts)
+            if val is _UNRESOLVED:
+                return _UNRESOLVED
+            out.append(val)
+        return out if isinstance(node, ast.List) else tuple(out)
+    return _UNRESOLVED
+
+
 def load_module_info_static(script_path: Path) -> tuple[dict, list[str]]:
     """静态提取 MODULE_INFO：返回 (可解析字段, 键名有序清单)。绝不 exec。
 
@@ -255,8 +282,7 @@ def load_module_info_static(script_path: Path) -> tuple[dict, list[str]]:
         if not isinstance(k, ast.Constant) or not isinstance(k.value, str):
             continue
         keys.append(k.value)
-        if isinstance(v, ast.Constant):
-            info[k.value] = v.value
-        elif isinstance(v, ast.Name) and v.id in consts:
-            info[k.value] = consts[v.id]
+        val = _resolve_literal(v, consts)
+        if val is not _UNRESOLVED:
+            info[k.value] = val
     return info, keys

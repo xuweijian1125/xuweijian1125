@@ -278,7 +278,7 @@ def test_static_module_info_reads_reference_form(tmp_path):
     assert info["version"] == "1.2.3", "引用形式的 version 未回溯到常量"
     assert info["name"] == "探针"
     assert keys == ["name", "version", "outputs"], "键名有序清单应保留声明顺序"
-    assert "outputs" not in info, "非字面量/非可解析常量不应进 info"
+    assert info["outputs"] == ["a", "b"], "字面量列表应进 info（key_functions/outputs 依赖此）"
 
 
 def test_static_module_info_never_raises(tmp_path):

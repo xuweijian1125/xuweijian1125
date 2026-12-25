@@ -205,6 +205,10 @@
 
 格式：`[日期][脚本] 坑描述 → 预防措施`
 
+- [2026-12-25][export_structure/update_map] ★**工具脚本用 `SCRIPT_DIR.parent` 当项目根，从 `releases/<版本>/code/` 运行会在版本副本里生成第二份 SYSTEM_MAP.md 与 工作区/，而分叉那份永远不会被体检发现**（双目录一致性只比 `.py`、不比 `.md`）。实证残留 `releases/v0.3.47/SYSTEM_MAP.md`（77447 bytes、与真实根差 40 行）。→ 一律委托 `common.paths.get_project_root()`：env `OPTION_PROJECT_ROOT` 且过判据才采信、否则沿 parents 向上探测、兜底 `PROJECT_ROOT`。★**判据必须双条件** `(p/"code").is_dir() and (p/"releases"/"current.txt").is_file()`——`releases/<版本>/` 下同样有 `code/`，单看 `code/` 会把副本根误判为项目根。
+- [2026-12-25][auto_version] ★**静态提取器只捕获标量，MODULE_INFO 的列表值被整体丢弃**——`key_functions`/`outputs`/`anchors_*`/`preserved_features`/`known_pitfalls` 全部拿不到。把消费方从 `exec` 改为委托静态提取时，若不同步修提取器，等于**用一个静默降级换另一个**（`03_关键函数.md` 会从 3300 行/71 小节渲染成空文件）。→ 新增 `_UNRESOLVED` 哨兵 + `_resolve_literal(node, consts)`（Constant 直取／Name 回溯顶层常量／List·Tuple 全元素可解析才逐项解析／含函数调用与推导式判 `_UNRESOLVED`），**preflight/postflight/capture_baseline/export_structure/update_map 五方同时受益**。★委托前必须逐项比对无损：实测 13 业务脚本 × 10 字段 `scripts_with_diff=0`；★既有断言可能锁的正是旧缺陷（`test_report_anchors.py:281` 原写 `assert "outputs" not in info`）。
+- [2026-12-25][export_structure] ★**同一个缺陷只修了一半**：批次1-P0 把 `capture_baseline.py` 的硬编码 `BUSINESS_SCRIPTS` 改成动态发现，`export_structure.py:26-30` 的**同名同内容列表一个字没动** ⇒ 预检覆盖 06c 了，导出的结构/关键函数文档仍漏掉 `04b`/`04c`/`06b`/`06c`/`06r`。→ 判定逻辑只允许存在一处，外部消费方委托而非复制常量/正则；守护测试须**同时禁止任一消费方自己复制 `\d\d[a-z]?` 正则**。改后纳入 10→15、`02_项目结构.md` 983→1460 行、`03_关键函数.md` 3300→5707 行（函数小节 71→126）。
+- [2026-12-25][tests] ★**断言「声明的函数在源码中存在」时，helper 漏收 import 别名会把合法声明误判为缺陷**。`06_report.py:49-53` 用 `from common.option_direction import get_direction_tag as _get_direction_tag` 等重命名后写进 `key_functions`，只收 `def`/`Assign`/`ClassDef` 的 helper 会报「源码中不存在」。→ `_bound_names()` 必须补 `ast.Import`/`ast.ImportFrom` 分支（取 `asname or name.split(".")[0]`）；★声明还可能带人类注释（`weather_commentary(已废弃,不再调用)`，源码 `:607` 真实存在）⇒ 比对前用 `_strip_annotation()` 剥离括号（`re.split` 的 `maxsplit` 须关键字传参，位置传参有 DeprecationWarning）。★真漂移（`06b_b2b_report.py:77` 的 `_build_a_table`/`_build_b_table`，源码无 def 无调用）不要静默放宽断言，用 **strict 对账**显式登记 `KNOWN_MISSING_DECLARATIONS` 并断言「实测缺失 == 已登记」，修好后用例会失败提醒删条目，防止登记集合沦为永久豁免名单。
 - [2026-12-25][tests] ★**夹具用直接赋值钉时间（`rf.datetime = _FakeDT`）会永久污染共享模块并泄漏到后续测试，制造出「代码缺陷」的假象**。`test_rate_window_gate.py` 的 `_freeze()` 没经 monkeypatch 注册 ⇒ 还原缺失，`test_get_rate_state_reuses_estimated_cache_before_publish` 把 `risk_free.datetime` 冻在 `2026-11-20 06:00` 并泄漏到后面的 `test_vrc_publish_expected_uses_rule_layer`，该测试调真实 `_publish_expected("20261120")` 拿到泄漏的清晨时刻 → 06:00 < 17:00 → 断言 `is True` 失败。→ **凡改共享模块属性（datetime/路径/环境变量）一律走 `monkeypatch.setattr`**，测试结束自动还原；★排查顺序仍是「先分清是代码缺陷还是断言/夹具缺陷」：本例失败信息指向生产函数返回值不对，真因却在三个测试之前的夹具泄漏。
 - [2026-12-25][common/risk_free] ★**缓存「存在即复用」不看状态，导致估算态一整天不自愈**——这才是「每日窗口期误报」的真根因，比「体检判据太严」深一层。原 `get_rate_state()` 只要当天 json 存在就直接返回：09:30 定时任务抓到 `estimated`（中债 17:00 才发布），18:09 用户跑一键运行时 02 读到的**仍是早晨那份 0.0**。实证：12-23/12-24/12-25 三个 json 的 `fetched_at` 全是 `2026-12-25 09:30:1x` 而 indicators mtime 是 18:09；历史日之所以 `verified`，只因它们的 json 是次日早晨**首次**生成（那时中债早已发布）⇒ **同一天里「当天」永远吃亏、「历史日」永远正常**。→ v0.2.0 新增 `_cache_reusable(data_date, st)`：`verified` 无条件复用、两源都到但 mismatch 复用（重取结果相同不白打接口）、单源缺则按 `_rate_publish_expected` 判过期。★**发布时点判据只写在 `risk_free` 一处**，新增公开出口 `rate_publish_expected()` 供 `run_all` 与体检委托，禁止外部复制 17:00/11:00 常量。
 - [2026-12-25][verify_rate_consistency] ★**用兜底值自证一致＝假通过**：`estimated` 日 json 的 `rate_used_pct` 也是 `0.0`，与产物 `rf_used=0.0` 比对必然「一致」，体检于是天天绿灯放行一个假利率。→ `status != "verified"` 时跳过数值比对。★另需注意**第四种场景**：F1 自愈生效后仍可能「用户傍晚没重跑日链、只跑体检」，此时 json 还是早晨的 `not_published`、indicators 仍 `rf=0`，只读 json 会误判窗口期正常放过 ⇒ 体检必须**交叉** json 的 `fetch_class` 与当前是否已过发布时点（已过点则提示重跑可自愈，属「用户没重跑」而非「系统故障」，不判失败）。
@@ -416,7 +420,7 @@
 <!-- AUTO_START：以下由 update_map.py 自动生成，勿手动修改 -->
 
 
-_自动生成时间：2026-12-25 20:28:13_
+_自动生成时间：2026-12-25 21:15:48_
 
 ### 模块清单
 
@@ -758,7 +762,10 @@ _自动生成时间：2026-12-25 20:28:13_
 - python: 3.14.3
 - os: Windows 11
 - machine: AMD64
-- mem_total_gb: 需 pip install psutil
+- mem_total_gb: 63.6
+- mem_available_gb: 38.0
+- cpu_cores: 8
+- cpu_threads: 16
 
 
 <!-- AUTO_END -->

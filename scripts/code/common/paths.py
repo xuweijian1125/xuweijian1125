@@ -23,6 +23,54 @@ PROJECT_ROOT = CODE_DIR.parent
 CONFIG_DIR = PROJECT_ROOT / "config"
 DEFAULT_CONFIG_FILE = CONFIG_DIR / "settings.json"
 
+
+# ---- 真实项目根解析（2026-12-25 批次2-2）----
+
+def get_project_root() -> Path:
+    """真实项目根（scripts/），按优先级取第一个有效来源。
+
+    优先级：
+      1. 环境变量 OPTION_PROJECT_ROOT，**且其下确有 code/ 与 releases/current.txt**
+      2. 从本模块 PROJECT_ROOT 向上探测：第一个同时含 code/ 与 releases/current.txt 的祖先
+      3. 兜底：本模块 PROJECT_ROOT（由 __file__ 推算）
+
+    为什么需要这个函数：update_map.py / export_structure.py 等工具脚本原先用
+    `SCRIPT_DIR.parent` 当项目根。从 releases/<版本>/code/ 副本运行时会算出
+    releases/<版本>/ ⇒ 在版本副本里**新建第二份 SYSTEM_MAP.md 与 工作区/**，
+    与真实根那份分叉，且分叉出来的那份永远不会被体检发现（双目录检查只比 .py）。
+
+    判据为什么用「code/ + releases/current.txt」双条件：releases/<版本>/ 下
+    同样有 code/，单看 code/ 会把副本根误判为项目根；而副本根下没有
+    releases/current.txt。双条件对以下三种场景都回到真实根：
+      · 从 code/ 运行（PROJECT_ROOT 本就是真实根）
+      · 从 releases/<版本>/code/ 运行（向上探测命中 scripts/）
+      · OPTION_PROJECT_ROOT 被误设成副本根（第 1 步校验不过，落到第 2 步）
+
+    刻意不抛异常、不建目录：与 get_margin_dir / get_long_history_dir 同口径——
+    本函数会被工具脚本在**模块顶层**调用，一旦抛异常脚本连 import 都过不去。
+    """
+    def _is_project_root(p: Path) -> bool:
+        return (p / "code").is_dir() and (p / "releases" / "current.txt").is_file()
+
+    env = os.environ.get("OPTION_PROJECT_ROOT", "").strip()
+    if env:
+        cand = Path(env)
+        if _is_project_root(cand):
+            return cand
+        # env 指向副本根或无效路径时不直接采信，继续向上探测（与
+        # get_long_history_dir 对「env 误设」场景的处理口径一致）。
+        for anc in cand.parents:
+            if _is_project_root(anc):
+                return anc
+
+    if _is_project_root(PROJECT_ROOT):
+        return PROJECT_ROOT
+    for anc in PROJECT_ROOT.parents:
+        if _is_project_root(anc):
+            return anc
+    return PROJECT_ROOT
+
+
 # 两融数据目录名（相对项目根的上两级，即与项目同级的工作区）
 MARGIN_DIR_NAME = "融资融券数据"
 

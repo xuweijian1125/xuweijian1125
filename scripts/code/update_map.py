@@ -10,13 +10,25 @@ from __future__ import annotations
 import argparse
 import re
 import sys
-import types
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional
 
 SCRIPT_DIR = Path(__file__).resolve().parent
-PROJECT_ROOT = SCRIPT_DIR.parent
+
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+from auto_version import load_module_info_static  # noqa: E402
+from common.paths import get_project_root  # noqa: E402
+
+# ★项目根不再用 SCRIPT_DIR.parent（2026-12-25 批次2-2）：
+# 从 releases/<版本>/code/ 副本运行时会算出 releases/<版本>/，于是在版本副本里
+# 新建第二份 SYSTEM_MAP.md，与真实根那份分叉；而分叉那份永远不会被体检发现
+# （双目录一致性检查只比 .py，不比 md）。
+# 委托 common.paths.get_project_root()：env OPTION_PROJECT_ROOT 优先＋向上探测
+# （判据 code/ + releases/current.txt 双条件），「从 code/ 运行」「从副本运行」
+# 「env 被误设成副本根」三种场景都回到真实根。
+PROJECT_ROOT = get_project_root()
 MAP_FILE = PROJECT_ROOT / "SYSTEM_MAP.md"
 AUTO_START = "<!-- AUTO_START：以下由 update_map.py 自动生成，勿手动修改 -->"
 AUTO_END = "<!-- AUTO_END -->"
@@ -25,29 +37,30 @@ MANUAL_END = "<!-- MANUAL_END -->"
 
 
 def load_module_info(script_path: Path) -> Optional[Dict]:
-    """执行脚本但只取 MODULE_INFO。
+    """读目标脚本的 MODULE_INFO。
 
-    关键：必须用 types.ModuleType + 临时注册 sys.modules。
-    否则带 @dataclass + from __future__ import annotations 的脚本
-    （00_validate.py / 02_compute_indicators.py）会因 dataclass
-    内部访问 sys.modules[cls.__module__].__dict__ 拿到 None 而崩溃。
+    ★不再用 exec（2026-12-25 批次2-2）。这是全仓第 4 处「exec 只为取一个字典」
+    的副本，前三处在 preflight / postflight / export_structure，已由批次1-P0
+    与本批委托掉。原实现用 types.ModuleType + 临时注册 sys.modules 执行整个脚本，
+    会触发被探测脚本的导入期副作用（实测 06_report.py 顶层
+    get_latest_reports_dir() → paths._ensure_dir → mkdir 真实日报目录），
+    且 except 分支把任何异常吞成 None ＝静默降级成「该脚本无 MODULE_INFO」。
+    现委托 auto_version.load_module_info_static（纯 AST、utf-8-sig、绝不 exec），
+    与发布链三方共用同一真相源。
+
+    ★委托无损已实测：对全部 13 个业务脚本逐字段比对 exec 与静态提取的结果，
+    name / version / inputs / outputs / anchors_a / anchors_b / anchors_global /
+    preserved_features / key_functions / known_pitfalls 十个字段全等（0 处差异）。
+    原 docstring 顾虑的「@dataclass + from __future__ import annotations 会崩」
+    在静态提取下不存在——它根本不执行模块，dataclass 装饰器也就不会被触发。
+
+    返回 None（而非 {}）以保持调用方 `if info:` 的既有跳过语义。
     """
-    mod_name = f"_update_map_probe_{script_path.stem}"
-    try:
-        source = script_path.read_text(encoding="utf-8")
-        mod = types.ModuleType(mod_name)
-        mod.__file__ = str(script_path)
-        sys.modules[mod_name] = mod
-        try:
-            code = compile(source, str(script_path), "exec")
-            exec(code, mod.__dict__)
-            return mod.__dict__.get("MODULE_INFO")
-        finally:
-            sys.modules.pop(mod_name, None)
-    except Exception as e:
-        sys.modules.pop(mod_name, None)
-        print(f"[警告] 读 {script_path.name} 的 MODULE_INFO 失败: {e}")
+    info, _keys = load_module_info_static(script_path)
+    if not info:
+        print(f"[警告] 读 {script_path.name} 的 MODULE_INFO 失败或该脚本未声明")
         return None
+    return info
 
 
 def load_all_module_info() -> List[Dict]:

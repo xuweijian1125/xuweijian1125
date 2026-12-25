@@ -12,22 +12,46 @@ from __future__ import annotations
 import ast
 import json
 import sys
-import types
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List
 
 SCRIPT_DIR = Path(__file__).resolve().parent
-PROJECT_ROOT = SCRIPT_DIR.parent
+
+# 脚本清单不再写死（v0.3.48，与 capture_baseline 同源）。
+# 原 BUSINESS_SCRIPTS 只有 10 项，04b/04c/06b/06c/06r 全部漏掉 ——
+# 导致改动模板与结构摘要不覆盖这些在役脚本，AI 拿不到它们的函数清单只能盲改。
+# 现改为动态发现：凡 auto_version.is_business_script 认定的业务脚本全部纳入，
+# 判据与版本号递增、基线捕获共用同一真相源，新增业务脚本自动进清单，不会再漂移。
+# 另加两个无数字前缀、但确实参与版本管理的脚本。
+_VERSIONED_EXTRA_SCRIPTS = ["run_all.py", "update_map.py"]
+
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+from auto_version import (  # noqa: E402
+    is_business_script,
+    load_module_info_static,
+)
+from common.paths import get_project_root  # noqa: E402
+
+# ★项目根不再用 SCRIPT_DIR.parent（2026-12-25 批次2-2，与 update_map 同口径）：
+# 从 releases/<版本>/code/ 副本运行时会算出 releases/<版本>/，于是在版本副本里
+# 另建一套 工作区/ 摘要产物，与真实根那份分叉，而分叉那份永远不会被体检发现。
+# 委托 common.paths.get_project_root()：env OPTION_PROJECT_ROOT 优先＋向上探测
+# （判据 code/ + releases/current.txt 双条件），三种运行场景都回到真实根。
+PROJECT_ROOT = get_project_root()
 RELEASES_DIR = PROJECT_ROOT / "releases"
 CURRENT_FILE = RELEASES_DIR / "current.txt"
 WORKSPACE_DIR = PROJECT_ROOT / "工作区"
 
-BUSINESS_SCRIPTS = [
-    "00_validate.py", "02_compute_indicators.py", "03_spot_features.py",
-    "04_percentile.py", "05_validate_leadlag.py", "06_report.py",
-    "07_scorecard.py", "05b_structure_validation.py", "run_all.py", "update_map.py",
-]
+
+def _discover_scripts(code_dir: Path) -> List[str]:
+    """动态发现纳入结构摘要的脚本名：业务脚本（判据同 auto_version）＋两个例外。"""
+    names = [p.name for p in sorted(code_dir.glob("*.py")) if is_business_script(p)]
+    for extra in _VERSIONED_EXTRA_SCRIPTS:
+        if extra not in names and (code_dir / extra).exists():
+            names.append(extra)
+    return names
 
 
 def _read_current() -> str:
@@ -37,24 +61,23 @@ def _read_current() -> str:
 
 
 def _load_module_info(script_path: Path) -> dict:
-    mod_name = f"_probe_{script_path.stem}"
-    try:
-        source = script_path.read_text(encoding="utf-8")
-        mod = types.ModuleType(mod_name)
-        mod.__file__ = str(script_path)
-        mod.__name__ = mod_name
-        sys.modules[mod_name] = mod
-        try:
-            exec(compile(source, str(script_path), "exec"), mod.__dict__)
-            return mod.__dict__.get("MODULE_INFO") or {}
-        finally:
-            sys.modules.pop(mod_name, None)
-    except Exception:
-        return {}
+    """读目标脚本的 MODULE_INFO。
+
+    ★不再用 exec：本函数曾是批次1-P0 修掉的同一病灶的第 3 处副本
+    （另两处在 preflight/postflight）。exec 会触发被探测脚本的导入期副作用
+    （如 06_report.py:66 顶层 mkdir 真实日报目录），且 except 吞异常后
+    返回 {} ＝静默降级成「该脚本无 MODULE_INFO」。现委托 auto_version
+    的静态 AST 提取，与发布链三方共用同一真相源；该提取器用 utf-8-sig 读，
+    带 BOM 的脚本也不会被误判。
+    """
+    info, _keys = load_module_info_static(script_path)
+    return info
 
 
 def _analyze(path: Path) -> Dict[str, Any]:
-    text = path.read_text(encoding="utf-8")
+    # utf-8-sig：仓库内有带 BOM 的 .py，用 utf-8 读会让 ast.parse 抛
+    # SyntaxError(U+FEFF) 并被下方 except 吞成「该脚本无函数」＝静默降级。
+    text = path.read_text(encoding="utf-8-sig")
     try:
         tree = ast.parse(text)
     except SyntaxError:
@@ -286,13 +309,15 @@ def main() -> int:
     print(f"[导出] 版本: {version}")
 
     scripts_data = {}
-    for name in BUSINESS_SCRIPTS:
+    names = _discover_scripts(code_dir)
+    print(f"[导出] 纳入脚本: {len(names)} 个（动态发现，判据同 auto_version.is_business_script）")
+    for name in names:
         p = code_dir / name
         if not p.exists():
             continue
         mi = _load_module_info(p)
         analysis = _analyze(p)
-        text = p.read_text(encoding="utf-8")
+        text = p.read_text(encoding="utf-8-sig")
         scripts_data[name] = {
             "module_info": mi,
             "analysis": analysis,
