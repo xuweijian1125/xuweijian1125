@@ -55,7 +55,7 @@ from typing import List, Optional, Tuple
 
 import pandas as pd
 
-SCRIPT_VERSION = "0.1.1"
+SCRIPT_VERSION = "0.1.2"
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -119,12 +119,13 @@ MODULE_INFO = {
     "outputs": [
         "日报/期权观测系统/最新/期权押注解读卡_{date}.html（阅读件，每次覆盖）",
         "日报/期权观测系统/归档/期权押注解读卡_{date}.html（按日留存）",
+        "data/card_status.json（运行状态账本：ok/skipped/failed + 字节数 + 落盘目标 + 时间戳）",
     ],
     "key_functions": [
-        "run", "_resolve_overlap_json", "load_pair", "load_overlap",
-        "load_index_names", "idx_label", "_as_float", "tri_state", "price_state",
-        "build_groups", "cell_bet", "cell_px", "render",
-        "_other_info", "_cls", "_footnote",
+        "run", "_write_card_status", "_resolve_overlap_json", "load_pair",
+        "load_overlap", "load_index_names", "idx_label", "_as_float",
+        "tri_state", "price_state", "build_groups", "cell_bet", "cell_px",
+        "render", "_other_info", "_cls", "_footnote",
     ],
     "preserved_features": [
         "只呈现风险定价痕迹，不含方向判断/买卖建议/价格预测",
@@ -133,7 +134,9 @@ MODULE_INFO = {
         "三态箭头（变贵↑/变便宜↓/死区内白字无箭头），现货与份额 A股红涨绿跌",
         "当日缺数据一律显示破折号，绝不用 0 占位",
         "当日有值而对照日缺＝「无对照」白字水平读数，不判涨跌也不上色（不伪造方向）",
-        "全链 fail-soft：缺依赖只打印[跳过]并 return 0，不中断日链",
+        "全链 fail-soft：任何异常都 return 0 不中断日链，但失败落 "
+        "data/card_status.json（status=failed）供体检报警；设计内跳过记 skipped、"
+        "代码异常记 failed，两者语义分开",
         "脚注披露分组口径、数据来源与缺口、各组规模、宽基互相关说明、"
         "「无对照」与「—」的区别、不适用声明",
     ],
@@ -154,6 +157,14 @@ MODULE_INFO = {
         "「比昨日贵／便宜」，无对照时上色＝凭空造方向，与「不伪造」原则冲突",
         "solo 与 na 的分界只看**当日**有没有值：当日缺即 na（哪怕对照日有值），"
         "绝不能因为对照日有值就反推出一个当日读数",
+        "v0.1.2(批8-C前置): run() 末尾的组主摘要打印必须留在 try 内——此前它在"
+        "所有 try 之外，build_groups 抛异常会穿透到 sys.exit 非零，run_one_date "
+        "见非零即 break，整条日链断、主日报都出不来",
+        "状态账本只在非隔离模式写：--output-dir 验证跑必须跳过 _write_card_status，"
+        "否则生产状态被验证态覆盖，体检读到假结果",
+        "_write_card_status 自身异常只 print 警告、绝不抛：记账不该有能力弄坏产物",
+        "产物非空下限 MIN_HTML_BYTES=1024：写盘成功不等于有内容，空壳 HTML 会骗过"
+        "只看退出码或文件存在性的检查；不达标只记 failed，绝不生成占位内容凑数",
     ],
 }
 
@@ -743,21 +754,87 @@ def _footnote(ov_payload, groups, idx_names, n_days):
 
 # ---------------------------------------------------------------- 入口
 
-def run(data_date: Optional[str] = None, output_dir: Optional[str] = None) -> int:
-    """生成解读卡。任何异常只打印 [跳过] 并 return 0，绝不中断日链。
+CARD_STATUS_REL = ("data", "card_status.json")
+MIN_HTML_BYTES = 1024   # 产物非空下限：防「写盘成功但内容是空壳」蒙混过关
 
-    output_dir 指定时**只**写该目录（验证隔离，防写穿真实日报目录）。
+
+def _write_card_status(
+    status: str,
+    *,
+    data_date: str = "",
+    stage: str = "",
+    reason: str = "",
+    exc_type: str = "",
+    targets: Optional[List[Path]] = None,
+    nbytes: int = 0,
+) -> Optional[Path]:
+    """把本次运行结果落到 data/card_status.json，供体检/发布后验证读取。
+
+    ★为什么需要它：run() 必须 return 0（run_one_date 见非零退出即 break，
+    日报都出不来），所以失败无法通过退出码传递。此前失败只 print [跳过]
+    就蒸发——整张卡静默不生成而日链照常绿、体检 8/8。账本把「失败」变成
+    可被检测的持久化状态。
+
+    status: ok / skipped / failed
+      ok      产物已落盘且非空
+      skipped 设计内跳过（CardSkip：缺依赖/对照日无数据），不报警
+      failed  真失败（代码异常/写盘失败/产物空壳），体检必须报警
+
+    自身任何异常只 print 警告，绝不影响主流程（记账不该有能力弄坏产物）。
     """
     try:
-        cur, prev, date, prev_date, n_days = load_pair(data_date)
+        payload = {
+            "status": status,
+            "data_date": data_date,
+            "stage": stage,
+            "reason": reason,
+            "exception_type": exc_type,
+            "targets": [str(t) for t in (targets or [])],
+            "bytes": int(nbytes),
+            "generated_at": pd.Timestamp.now().isoformat(timespec="seconds"),
+            "script_version": SCRIPT_VERSION,
+        }
+        p = PROJECT_ROOT.joinpath(*CARD_STATUS_REL)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        return p
+    except Exception as e:                      # noqa: BLE001
+        print(f"[警告] 解读卡状态账本写入失败（不影响产物）: {e}")
+        return None
+
+def run(data_date: Optional[str] = None, output_dir: Optional[str] = None) -> int:
+    """生成解读卡。任何异常都不中断日链（return 0），但失败会落状态账本。
+
+    ★链保护与可观测性分工：return 0 必须保留（run_one_date 见非零退出即
+    break，日报都出不来）；但「代码异常」记 failed 让体检报警、「设计内
+    跳过」记 skipped 只提示——此前两者都只 print [跳过] 就蒸发，语义混同
+    正是静默失败的根因。
+
+    output_dir 指定时**只**写该目录（验证隔离，防写穿真实日报目录），且
+    **不写状态账本**：验证跑不得把生产状态覆盖成验证态。
+    """
+    isolated = bool(output_dir)
+    ddate = (data_date or "").strip()
+
+    def _rec(status: str, **kw) -> None:
+        if isolated:
+            return
+        _write_card_status(status, data_date=ddate, **kw)
+
+    try:
+        cur, prev, date, prev_date, n_days = load_pair(ddate or None)
         ov_payload = load_overlap()
         idx_names = load_index_names()
         html = render(cur, prev, date, prev_date, ov_payload, idx_names, n_days)
     except CardSkip as e:
         print(f"[跳过] 期权押注解读卡未生成：{e}")
+        _rec("skipped", stage="load", reason=str(e))
         return 0
     except Exception as e:                      # noqa: BLE001
-        print(f"[跳过] 期权押注解读卡生成失败（{type(e).__name__}）: {e}")
+        print(f"[失败] 期权押注解读卡生成失败（{type(e).__name__}）: {e}")
+        _rec("failed", stage="render", reason=str(e), exc_type=type(e).__name__)
         return 0
 
     fname = OUT_NAME_TPL.format(date=date)
@@ -774,13 +851,35 @@ def run(data_date: Optional[str] = None, output_dir: Optional[str] = None) -> in
             t.write_text(html, encoding="utf-8")
             print(f"[OK] 期权押注解读卡 -> {t}")
     except Exception as e:                      # noqa: BLE001
-        print(f"[跳过] 期权押注解读卡写盘失败（{type(e).__name__}）: {e}")
+        print(f"[失败] 期权押注解读卡写盘失败（{type(e).__name__}）: {e}")
+        _rec("failed", stage="write", reason=str(e), exc_type=type(e).__name__)
         return 0
 
-    groups = build_groups(cur, ov_payload, idx_names)
-    for gcode, g in groups:
-        print(f"  组主 {gcode} {g['name']}: 成员 {len(g['members'])} 只 "
-              + "、".join(m[0] for m in g["members"]))
+    # ★产物非空校验：写盘「成功」不等于有内容。空壳 HTML 会骗过一切只看
+    # 退出码或文件存在性的检查，必须量到字节数才算数。不达标只记 failed，
+    # 绝不生成占位内容凑数（不伪造）。
+    nbytes = len(html.encode("utf-8"))
+    landed = [t for t in targets if t.exists()]
+    if nbytes < MIN_HTML_BYTES or len(landed) != len(targets):
+        msg = (f"渲染 {nbytes} 字节（下限 {MIN_HTML_BYTES}）、"
+               f"落盘 {len(landed)}/{len(targets)}")
+        print(f"[失败] 解读卡产物不完整：{msg}")
+        _rec("failed", stage="size_check", reason=msg, targets=targets, nbytes=nbytes)
+        return 0
+
+    # ★组主摘要只是日志装饰，绝不允许它有断链能力：此前这段在所有 try 之外，
+    # build_groups 抛异常会穿透到 sys.exit 非零 → run_one_date break →
+    # 整条日链断、主日报都出不来（正是 pitfall 明令禁止的后果）。
+    try:
+        groups = build_groups(cur, ov_payload, idx_names)
+        for gcode, g in groups:
+            print(f"  组主 {gcode} {g['name']}: 成员 {len(g['members'])} 只 "
+                  + "、".join(m[0] for m in g["members"]))
+    except Exception as e:                      # noqa: BLE001
+        print(f"[警告] 组主摘要打印失败（产物已生成，不影响）: "
+              f"{type(e).__name__}: {e}")
+
+    _rec("ok", stage="done", targets=landed, nbytes=nbytes)
     return 0
 
 

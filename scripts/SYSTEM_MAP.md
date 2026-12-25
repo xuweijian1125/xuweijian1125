@@ -205,6 +205,10 @@
 
 格式：`[日期][脚本] 坑描述 → 预防措施`
 
+- [2026-12-25][capture_baseline] ★**基线白名单写死 10 项，预检对未收录脚本报假绿灯（比报错更危险）**。`BUSINESS_SCRIPTS` 是硬编码列表，`06c`/`06r`/`06b`/`04b`/`04c` 全不在内 ⇒ 预检的「函数清单」与「MODULE_INFO 完整性」两项校验**直接跳过**这些脚本。实证：06c 新增两个函数后跑预检得到 `[通过] 无问题 RC=0`，**连一条新增函数警告都没有**。→ 已改为**动态发现**，判据复用 `auto_version.is_business_script`（`^\d\d[a-z]?_.*\.py$`）+ 例外表 `_VERSIONED_EXTRA_SCRIPTS`，与版本号递增共用同一真相源；纳入脚本 10 → 15。★**看到预检「无问题」但自己明明加了函数，第一反应必须是怀疑基线没覆盖到，而不是相信绿灯**。`_load_module_info` 同时从 `exec` 改为静态 AST 提取——扫描面扩大后 exec 会在导入期触发各脚本顶层副作用（`preflight_check` 早已因同一理由放弃 exec）。
+- [2026-12-25][tests] ★**`ast.walk(函数节点)` 会连嵌套函数一起扫，把正确代码判成失败**（136 号「锁实现细节」教训重演）。守护测试要锁「`run()` 只 return 0」，用 `ast.walk(run_node)` 抓到嵌套 `_rec` 里的裸 `return`（返回 `None`、无人使用、完全正确）⇒ AssertionError。→ 遍历须停在函数边界：`_walk_excluding_nested()` 遇 `FunctionDef`/`AsyncFunctionDef`/`Lambda` 即不深入。★同类风险遍布 AST 守护测试——凡断言「某函数内不得出现 X」，先想清楚嵌套函数算不算。
+- [2026-12-25][verify_*] **判定分支打印「总体: 通过」后忘记 `return`，会掉进后续校验被改判失败**。`verify_card_status.py` 的 `skipped` 分支缺 return，继续走产物核验因 `bytes=0` 返回 1 ⇒ 每月到期日、历史不足 2 日等设计内跳过让**体检天天报红**；且 `run_checks` 取首个「总体:」行会显示「通过」却 RC≠0，自相矛盾。→ 每个判定分支写完立即确认是否 return；守护测试须覆盖「通过态返回码确为 0」而不只看打印文本。
+- [2026-12-25][06c] **产物字节数账本值 ≠ 磁盘值，差额是 CRLF 个数（不是缺陷）**。Windows 文本模式把 LF 写成 CRLF，账本 `bytes` 记的是**渲染内容在内存中的 UTF-8 长度**（61154），磁盘文件每行多 1 字节（61641，差 487 = CRLF 个数）。→ 核对产物大小时**不要拿账本值与 `stat` 直接比等**；不变量应为「磁盘字节 ≥ 账本字节 且 ≥ MIN_HTML_BYTES」（CRLF 转译只会让磁盘更大）。
 - [2026-12-24][tests] **夹具绕过生产链路，两处恒空 bug 被掩盖 33 天**。`test_p3_data_chain.py` 的 E4 用手工 `_ts_df()`（每类型 2 个 dte 点、无 `expire_date` 列）直接喂 `aggregate_option_features`，**从不调用 02 的 `_compute_iv_term_structure`**，所以 `len(t) >= 2` 在测试里永远成立，而生产路径因 groupby 缺 `expire_date` 只吐 1 个期限点 → `term_near_far` 恒空；`_agg_ind()` 又把 `expire_date` 与 `_expire_date` 设成同一紧凑串、skew 一律传空 DataFrame，从未复现「短横线 vs 紧凑串」失配 → `skew_near` 恒空。→ 凡断言下游消费列非空的测试，夹具必须走**上游脚本的真实输出**，不得手工构造上游产物；构造前先核对落盘格式（本例 02 line 592-595 把 `_expire_date` 转成 isoformat，与 skew 的紧凑串不同源）。守护测试：`tests/test_emotion_chain_fix.py`（5 项，含 02→03 端到端）。
 - [2026-12-24][apply_staging] ~~**一次只处理单个 target**~~ **[2026-12-25 批8-A 已修，作废]** 旧版 `_apply_incremental` 只对单 target 声明生效，多脚本改动被迫分次发布（02 走 v0.3.39、03 走 v0.3.40）。→ 现已支持一次声明跨多文件：`06_改动声明.json` 改用 `{"mode":"incremental","files":[{"target":...,"operations":[...]}, ...]}`，整批只吃一个版本号；旧版单文件 `{target, operations}` 格式仍自动兼容消费。生成方 `export_structure._render_template()` 已同步出新格式模板。守护测试 `tests/test_multi_file_declaration.py`（22 项）。★两版混用（顶层 target 与 files 共存）直接报错，声明格式非法返回 `[]`（区别于「无改动」的 `None`），不会被静默跳过。
 - [2026-12-24][capture_baseline] **发布后漏跑基线捕获，下次预检必炸**。基线 `snapshots/baseline_LATEST.json` 停在旧版本时，`preflight_check` 会把上一版的正常函数增删当成本次违规（本次报 3 个假错误：06 删除 `_causal_glossary_lines`/`_load_causal_stats`、05 版本号未递增）。→ 每次 switch 之后立即重跑 `capture_baseline.py`；改基线前先备份旧基线（本次 `baseline_v0.3.37_备份_20261224.json`）。
@@ -404,21 +408,24 @@
 <!-- AUTO_START：以下由 update_map.py 自动生成，勿手动修改 -->
 
 
-_自动生成时间：2026-12-24 22:58:10_
+_自动生成时间：2026-12-25 17:58:39_
 
 ### 模块清单
 
 | 脚本 | 版本 | 输入 | 输出 |
 |---|---|---|---|
-| 00_validate.py | 0.2.7 | data/raw/*.xls（上海期权/深圳期权/现货观察池） | data/validated/validated_{date}.parquet, data/validated/validation_{date}.json |
+| 00_validate.py | 0.2.8 | data/raw/*.xls（上海期权/深圳期权/现货观察池） | data/validated/validated_{date}.parquet, data/validated/validation_{date}.json |
 | 02_compute_indicators.py | 0.3.9 | data/validated/validated_{date}.parquet | data/indicators/indicators_{date}.parquet, data/indicators/surface_{date}.parquet, data/indicators/walls_{date}.parquet, data/indicators/iv_skew_{date}.parquet, data/indicators/iv_term_structure_{date}.parquet |
 | 03_spot_features.py | 0.4.16 | data/indicators/indicators_{date}.parquet, data/indicators/iv_skew_{date}.parquet, data/indicators/iv_term_structure_{date}.parquet, data/raw/现货观察池*.xls | data/features/features_today_{date}.parquet, data/features/features_history.parquet |
 | 04_percentile.py | 0.2.9 | data/features/features_history.parquet | data/features/features_pct_{date}.parquet |
+| 04b_long_history_percentile.py | 0.1.0 | data/long_history/features/iv_term_long_by_code.parquet, data/long_history/config/iv_history_rules.json | data/features/long_history_pct.parquet, data/features/long_history_pct_current.parquet, data/features/long_history_pct_state.json |
+| 04c_long_history_pcr.py | 0.1.0 | data/long_history/external/qqday/sh/shqq_history.parquet, data/long_history/external/qqday/sz/szqq_history.parquet, data/long_history/external/history/contract_map_sh.parquet, data/long_history/external/history/contract_map_sz.parquet, data/long_history/config/iv_history_rules.json | data/features/pcr_long_history_levels.parquet, data/features/pcr_long_history_pct.parquet, data/features/pcr_long_history_current.parquet, data/features/pcr_long_history_state.json |
 | 05_validate_leadlag.py | 0.2.3 | data/features/features_history.parquet | data/validation/leadlag_report_{date}.xlsx |
 | 05b_structure_validation.py | 0.1.13 | data/features/features_history.parquet, data/indicators/indicators_{date}.parquet（可选） | data/validation/structure_{date}.parquet, data/validation/structure_events_history.parquet, data/validation/structure_report_{date}.xlsx, data/validation/structure_summary_{date}.md |
 | 06_report.py | 0.6.20 | data/features/features_pct_{date}.parquet, data/features/features_today_{date}.parquet | reports/daily_report_{date}.md（完整版归档）, 最新日报.md（完整版，根目录，每次覆盖，有日期守卫） |
 | 06b_b2b_report.py | 0.4.13 | data/features/features_pct_{date}.parquet, data/features/features_today_{date}.parquet, data/validation/structure_{date}.parquet（经 06_report._load_structure_map） | reports/b2b_report_{date}.md（B2B 版归档）, 最新B2B日报.md（B2B 版，根目录，每次覆盖，有日期守卫） |
-| 06r_interpret_report.py | 0.5.0 | data/features/features_pct_{date}.parquet, data/validation/structure_{date}.parquet（经 06._load_structure_map） | reports/interpret_{date}.md（内部归档）, 最新解读报告.md（根目录） |
+| 06c_betting_card.py | 0.1.2 | data/features/features_history.parquet（03 产出，标的级日度）, data/index_weights/宽基行业重叠_实测.json（实测成分股重叠覆盖率）, data/index_weights/industry/_fetch_meta.json（行业指数权威中文名） | 日报/期权观测系统/最新/期权押注解读卡_{date}.html（阅读件，每次覆盖）, 日报/期权观测系统/归档/期权押注解读卡_{date}.html（按日留存）, data/card_status.json（运行状态账本：ok/skipped/failed + 字节数 + 落盘目标 + 时间戳） |
+| 06r_interpret_report.py | 0.6.1 | data/features/features_pct_{date}.parquet, data/validation/structure_{date}.parquet（经 06._load_structure_map）, data/features/long_history_pct_current.parquet（04b 产出，缺失则观测节降级跳过）, data/features/pcr_long_history_current.parquet（04c 产出，缺失则观测节降级跳过）, data/features/pcr_long_history_state.json（04c 记账，跨源偏差/截断等披露字段来源） | reports/interpret_{date}.md（内部归档）, 最新解读报告.md（根目录） |
 | 07_scorecard.py | 0.1.16 | data/features/features_history.parquet | data/scorecard/scorecard_{date}.xlsx, data/scorecard/scorecard_summary_{date}.md |
 
 ### 锚点清单（替换时逐条对照）
@@ -466,6 +473,16 @@ _自动生成时间：2026-12-24 22:58:10_
 - [ ] 复用 06_report._load_structure_map，与完整版同源
 - [ ] 日报归档 reports/，根目录保留最新B2B日报.md，日期守卫不回退
 
+**06c_betting_card.py**
+- [ ] 只呈现风险定价痕迹，不含方向判断/买卖建议/价格预测
+- [ ] 组主＝有期权映射的宽基指数基金、成员＝行业指数基金，按实测覆盖率归组
+- [ ] 下跌恐慌押注＝近月虚值认沽 IV（绿系）、上涨押注＝近月虚值认购 IV（红系）
+- [ ] 三态箭头（变贵↑/变便宜↓/死区内白字无箭头），现货与份额 A股红涨绿跌
+- [ ] 当日缺数据一律显示破折号，绝不用 0 占位
+- [ ] 当日有值而对照日缺＝「无对照」白字水平读数，不判涨跌也不上色（不伪造方向）
+- [ ] 全链 fail-soft：任何异常都 return 0 不中断日链，但失败落 data/card_status.json（status=failed）供体检报警；设计内跳过记 skipped、代码异常记 failed，两者语义分开
+- [ ] 脚注披露分组口径、数据来源与缺口、各组规模、宽基互相关说明、「无对照」与「—」的区别、不适用声明
+
 **06r_interpret_report.py**
 - [ ] 判定逻辑全部复用规则层，本脚本零复制判定代码
 - [ ] 仅内部自用，不对外发布（合规红线）
@@ -475,27 +492,33 @@ _自动生成时间：2026-12-24 22:58:10_
 
 ### 关键函数清单
 
-- **00_validate.py**：_adapt_option_df, _validate_contracts, _validate_schema, _validate_future_leakage, _read_spot_map, _infer_underlying
+- **00_validate.py**：_adapt_option_df, _validate_contracts, _validate_schema, _validate_future_leakage, _read_spot_map, _infer_underlying, _null_rate
 - **02_compute_indicators.py**：_compute_gex, _compute_surface_matrix, _compute_iv_skew, _compute_iv_term_structure, _aggregate_walls, _classify_expiry_bucket, _classify_moneyness_bucket
 - **03_spot_features.py**：aggregate_option_features, compute_divergence, compute_b_proxy_features, compute_proxy_conduction, merge_features, compute_box_features, append_history
 - **04_percentile.py**：compute_for_code, compute_derived, _pct_of, share_signal_of
+- **04b_long_history_percentile.py**：compute_for_code, _rolling_pct, _pct_of, build_current, resolve_asof, run
+- **04c_long_history_pcr.py**：build_join, aggregate_levels, compute_for_code, _rolling_pct, _pct_of, build_current, resolve_asof, run
 - **05_validate_leadlag.py**：build_targets, group_test, regression_test, event_study, walk_forward, sample_size_check, lag_scan, strict_lag_verdict, _bh_fdr
 - **05b_structure_validation.py**：compute_structure_labels, define_events, compute_lead_time, stratified_event_study, conditional_hit_rate, baseline_compare, _share_signal_shared
 - **06_report.py**：build_a_section, build_b_section, run, _get_direction_tag, interpret_row, _persist_text, _wall_gloss, _capital_divergence_note, _collect_signals_for, _signal_line, _proxy_mech_for, _fmt_direction, _fmt_wall_dist, _fmt_own_label, _minor_proxy_notes, _fmt_shape_line, _rebalance_note, _data_dictionary, _dict_lookup, weather_commentary(已废弃,不再调用)
 - **06b_b2b_report.py**：run, build_b2b_report, _load_today, _build_a_table, _build_b_table, _build_quality_section, _fmt_iv, _fmt_skew, _fmt_pcr, _fmt_gex, _fmt_ratio, _wall_state_cn, _margin_cell, _sample_cell, _write_latest_with_guard, _read_latest_report_date, _shape_line
-- **06r_interpret_report.py**：run, build_verdict_block, build_stock_section, build_appendix, _verdict_a
+- **06c_betting_card.py**：run, _write_card_status, _resolve_overlap_json, load_pair, load_overlap, load_index_names, idx_label, _as_float, tri_state, price_state, build_groups, cell_bet, cell_px, render, _other_info, _cls, _footnote
+- **06r_interpret_report.py**：run, build_verdict_block, build_stock_section, build_appendix, _verdict_a, build_long_history_section, build_long_history_pcr_section
 - **07_scorecard.py**：prepare, score_direction, score_wall, score_gex, score_momentum, score_share, score_margin, score_box_amp, score_box_life, summarize
 
 ### 坑清单（镜像，真坑在人工区）
 
 **00_validate.py**
+- v0.2.8: _null_rate 必须显式判字符串占位符，不能只用 isna()。期权链列是 str 类型，交易所未算完时填 '--'/纯空白，isna() 数不到（2026-11-06 实测 714 行占位符报 0.0000 空值率被放行）。占位符集合内联在 _null_rate 内，与 common/raw_integrity.py 同向；改判空口径两处一起改
+- v0.2.8: MAX_NULL_RATE = 0.0（原 0.30）。原始数据是唯一不可补回的资源，任一必填列出现任何缺失即阻断并提示当日重新下载。回溯已双路径实测：34 个交易日 × 11 必填列全部 0.000000%（重跑适配层 + 读 validated 产物），收到 0% 不会卡死任何历史日期
+- v0.2.8: IV 超范围（如到期日当天 dte->0 反解发散到 300%+）不得改成 error 阻断——那是完整数据不是缺失，历史日期无法重下，阻断会让每月到期日永久卡死。占位符已由 _null_rate 在校验层拦住，无需再动 _validate_contracts
 - option_type映射必须用str(x).strip().upper()，x.upper()会因float崩溃
 - v0.2.7: 读文件与备注行剔除统一走 common/io_utils.load_table()，本文件不再自带一份解析逻辑；改解析规则只改 io_utils 一处，否则 raw_integrity 与 00_validate 会再次口径漂移
 - _validate_contracts必须有return df，否则去重不生效
 - 重复合约去重不阻断，快照时间晚于当前只warning
 - 缺现货价标的：EXPECTED_EXCLUDE主动剔除走info，其余走warning
 - PREFIX_MAP需含短前缀'科创50'/'科创板50'兜底
-- v0.2.6: _validate_value_plausibility 校验项清单（覆盖到字段在但数值荒谬）：① IV 取值种类≤2 种 或 IV 最大值<1%（疑似未计算/字段错位）；② 某标的全部合约行权价相同（疑似列错位）；③ 持仓量整列同值且≥20行（疑似填充/占位）；④ 到期月数量>12 或 <2（常规3~6）；⑤ 快照时间>3种取值（疑似混入不同时点）。**只报 warning 不修数值、不阻断**——修数值等于伪造事实。未覆盖：现价与期权隐含价背离、跨日行数突变、行权价间距异常，如需可后续追加
+- v0.2.6: _validate_value_plausibility 校验项清单（覆盖到字段在但数值荒谬）：① IV 取值种类≤2 种 或 IV 最大值<1%（疑似未计算/字段错位）；② 某标的全部合约行权价相同（疑似列错位）；③ 持仓量整列同值且≥20行（疑似填充/占位）；④ 到期月数量>12 或 <2（常规3~6）；⑤ 快照时间>3种取值（疑似混入不同时点）。只报 warning 不修数值、不阻断——修数值等于伪造事实。未覆盖：现价与期权隐含价背离、跨日行数突变、行权价间距异常，如需可后续追加
 - v0.2.3: _adapt_option_df 无条件保证 underlying_code/spot_price 两列存在，推断失败打印实际列名
 - v0.2.3: run_validation 按 data_date 过滤 all_files，排除所有现货池文件（不只第一个）
 - v0.2.2: _read_spot_map 扩充现货池列名候选，失败时打印实际列名
@@ -551,6 +574,30 @@ _自动生成时间：2026-12-24 22:58:10_
 - v0.2.1: share_chg_5d 进 PCT_FEATURES；share_signal 四象限阈值 |share_chg_5d|<3% 记噪声
 - v0.2.1: share 原始值来自 03，04 只算变化率和信号，不回写 features_history
 - v0.2.9(接线1): PCT_FEATURES 追加 near_pcr_vol/far_pcr_vol/pcr_vol/proxy_pcr_vol（03 v0.4.13 产出的成交量PCR）；仅观测分位，不进信号判定；历史无此列自动置NaN；分位样本量同样受 _pct_of 至少10个有效值约束
+
+**04b_long_history_percentile.py**
+- 长历史是**冻结快照**：末日 20261223 落后于日链 data_date，且无重建脚本在位。current 快照按 (code, feature) 各自回退到最近非 NaN 日，不同特征的 asof_date 可能不同，不可当成同一天读
+- near 桶在到期日附近会缺失/失真（临期 IV 飙升，510050 实测 0.191→0.473），故 asof 回退是必需步骤而非可选优化
+- 分位列后缀 _lpct_* 与短历史 04 的 _pct_* 严格区分：两者口径已实测证伪不可互换（iv_term_spread vs term_near_far 相关仅 -0.4679、iv_near_atm vs atm_iv 系统偏 +0.02095），禁止互相替代或混用
+- 本产物**不进** common/option_direction 投票链、**不写入** run_backfill.SCRIPT_ORDER；rules gate=enabled:false 期间只作观测层
+- by_code 表已无哨兵污染（IV 列 ≥2.999 计数 0、非有限值 0），故按原值读入不裁剪；iv_hv_ratio_near 有 69 个 ≥2.999 但它是比值列（max 7.1721、p99 2.9355），属合法取值，哨兵阈值不适用。README §二 的哨兵警告针对的是 iv_history_contracts.parquet 的 iv_bs
+- 恒 exit 0：输入缺失或异常都只披露不阻断日链，异常摘要写入 state 的 last_error 供事后审计
+- 幂等签名含 SCRIPT_VERSION + 窗口常量 + data_date + 两个输入文件的 SHA256，任一变化即重算；未变则跳过写盘，保证二跑零漂移
+- lvalid_* 列是该窗口内**非空值个数**，不等于窗口长度（长历史里 near 桶有 4.9~5.6% 的天然 NaN）；判读分位可信度须看它而非 lh_sample_days
+
+**04c_long_history_pcr.py**
+- 长历史是**冻结快照**：末日 20261223 落后于日链 data_date（实测滞后 1 天、无同日重叠），current 快照按 (code, feature) 各自回退到最近非 NaN 日，不同特征的 asof_date 可能不同，不可当成同一天读
+- ★**跨源偏差**：本脚本输入源（外部 qqday）与生产源（通达信 xls）的 oi 平均绝对相对偏差 1.12%（vol 100% 一致，偏差仅集中 6 个交易日、归因下载快照时点不同）。把生产当前值喂进本脚本的长历史分布，30/70 投票有 2.6%(4/154) 概率翻转（far_pcr 仅 0.6%）。本脚本不做跨源混算，该代价须在消费端（06r）如实披露
+- near 桶必须施加到期日闸（median dte<0.005 → 整桶 NaN），否则与短历史 near_pcr 口径不可比：短历史有 22 行 near_pcr=NaN 而 pcr_oi 有值，纯由此闸造成；重建侧闸触发率 12.1%
+- option_type 在 contract_map 里是 'C'/'P'，与生产侧 indicators 的 option_type_norm（'CALL'/'PUT'）**字面不同**，join 后直接用 C/P，不要按生产侧字面过滤（否则全表零命中）
+- qqday 的 date 是 int64、contract_map 的 expire_date 是 8 位字符串，两列类型不同；输出统一 astype(str) 后再比较，避免 int/str 混比恒 False
+- 分位列后缀 _lpct_* 与短历史 04 的 _pct_* 严格区分：长窗(252/504/全) 与短窗(20) 口径已实测证伪不可互换（同一当前值最大相差 -84.2pp），禁止互相替代或混用
+- common/option_direction.compute_percentile_by_code 内有 hist.iloc[-window:]（ROLL_WINDOW=20）截断，把 11 年原始值喂进去算出的仍是『最近 20 天位置』。消费端必须直接读本脚本产出的 _lpct_* 列
+- 本产物**不进** common/option_direction 投票链、**不写入** run_backfill.SCRIPT_ORDER；接入判定层须用户另行批准
+- 恒 exit 0：输入缺失或异常都只披露不阻断日链，异常摘要写入 state 的 last_error 供事后审计
+- 幂等签名含 SCRIPT_VERSION + 口径常量 + data_date + 五个输入文件的 SHA256（qqday 两表合计约 21MB、contract_map 两表约 2MB，签名耗时 亚秒级），任一变化即重算；未变则跳过写盘，保证二跑零漂移
+- lvalid_* 列是该窗口内**非空值个数**，不等于窗口长度（near_pcr 因到期日闸与 call_oi=0 有天然 NaN）；判读分位可信度须看它而非 lh_sample_days
+- GEX 无法用同法重建：contract_map_sh.unit 在 2015-2025 年 100% 缺失、仅 2026 年有 67.2% 缺失且有值 [10000,10179,10180]（证明乘数非常数），唯一可补源 hybg_contracts 与沪市 contract_code 交集为 0；02::_compute_gex 的 E16 硬阻断禁止 fillna(1)。故本脚本只重建 PCR，不含 GEX
 
 **05_validate_leadlag.py**
 - 样本<60天友好跳过，退出码0，不阻断
@@ -654,12 +701,31 @@ _自动生成时间：2026-12-24 22:58:10_
 - 输出目录用绝对路径（PROJECT_ROOT/reports），不依赖 cwd
 - v0.4.12(接线3): _spot_lines 收盘价行后加形态透传行，同源复用 06_report._fmt_shape_line（_shape_line 惰性加载缓存，避免第二份实现）；形态是采集源描述，文案含不参与判定声明，无方向/建议词；B区仍不呈现代理解读
 
+**06c_betting_card.py**
+- 严禁加入方向/看多/看空/崩溃价/安全垫/买卖/抄底等含投资建议语义的词
+- 严禁重新引入因果检验编号、样本需求、效应值口径（能力线已整体移除）
+- 项目根必须 env 优先：__file__.parents[1] 在 releases/<版本>/code/ 下指错根
+- 必须吃下 --date：run_all 对每个脚本都传，不接则 argparse 报错断整条链
+- 异常必须 return 0：run_one_date 见非零退出即 break，日报都出不来
+- --output-dir 指定时只写该目录，不得同时写日报目录（验证隔离，防写穿）
+- v0.1.0(批5): 由工作区原型正式化；脚注样本天数与行业指数只数改为动态实测，原写死的「33 个交易日」「14 只行业指数」在数据刷新后即为事实漂移
+- 刻意不进 run_backfill.SCRIPT_ORDER：三处测试锁死该清单（10 项/06 家族三项）
+- v0.1.1(批7): tri_state 新增 solo 态。★给 tri_state 加任何新状态，必须同步四处消费者 ARROW / cell_bet / cell_px / _cls——后两处是字典下标取值，漏一个即 KeyError，而 run() 是 fail-soft，结果是整张卡静默不生成
+- solo 一律白字、禁止上 put-*/call-*/px-* 涨跌色：颜色在本卡编码的是「比昨日贵／便宜」，无对照时上色＝凭空造方向，与「不伪造」原则冲突
+- solo 与 na 的分界只看**当日**有没有值：当日缺即 na（哪怕对照日有值），绝不能因为对照日有值就反推出一个当日读数
+- v0.1.2(批8-C前置): run() 末尾的组主摘要打印必须留在 try 内——此前它在所有 try 之外，build_groups 抛异常会穿透到 sys.exit 非零，run_one_date 见非零即 break，整条日链断、主日报都出不来
+- 状态账本只在非隔离模式写：--output-dir 验证跑必须跳过 _write_card_status，否则生产状态被验证态覆盖，体检读到假结果
+- _write_card_status 自身异常只 print 警告、绝不抛：记账不该有能力弄坏产物
+- 产物非空下限 MIN_HTML_BYTES=1024：写盘成功不等于有内容，空壳 HTML 会骗过只看退出码或文件存在性的检查；不达标只记 failed，绝不生成占位内容凑数
+
 **06r_interpret_report.py**
 - 本报告含判断性结论（看多/风险计数、机制判定），**禁止对外发布**
 - 判定口径改动必须改规则层，绝不能在本脚本另写一套
 - B区14个标的代理权重高度重合，其'破位'是同一大盘信号的重复，禁止当独立证据计数
 - 系统上线初期样本少，绝大多数规则未验证，不得写成已验证结论
 - v0.5.0(2026-12-24): 因果检验能力线整体移除，系统以解读市场情绪为方向。凡涉及机制驱动力的措辞一律标注「未经实证验证的机制假设」，禁止重新引入检验编号、样本需求、效应值等因果口径
+- v0.6.0(2026-12-25): 新增长历史 IV 分位观测节（批3 接线）。**只读** 04b 的 long_history_pct_current.parquet，到期日回退已由 04b 单点应用，本脚本禁止重算分位或重做回退（曾有多处各存一份口径导致漂移的教训）；长历史分位后缀 _lpct_* 与短历史 _pct_* **口径已实测证伪不可互换**（iv_term_spread vs term_near_far 相关仅 −0.4679），禁止混读或相互替代；rules gate=enabled:false，本节纯观测不进任何判定/投票；产物缺失（补跑链不含 04b）时优雅降级跳过，不得让整份报告崩
+- v0.6.1(2026-12-25): 新增长历史 PCR 分位观测节（批4-C 收口）。**只读** 04c 的 pcr_long_history_current.parquet + 同名 state.json，跨源偏差/join 覆盖度/contract_map 截断三项披露字段**必须原样转述**（04c 的 cross_source_note 末句明写「披露责任在消费端 06r」）；★长窗分位**只接观测层、不接判定层**，实测依据存于 工作区/批4C_复核补录_G5至G10_20261225.md：①PCR 侧口径兼容（重叠期相关 +0.990001、投票语义两轨一致率 100%）；②SKEW 侧不兼容（短表投票列 near_skew 与长表 iv_near_skew 相关仅 +0.1547、到期桶错位一档、长窗分位永久贴地 4/6 标的=0.0，接入即命中 common/option_direction.py:26-28 防范的「永久单边」）；③option_direction_score 要求两票同窗才给 A/B 级，单升 PCR 会让 grade 恒为 C（consistency=部分），判定层净收益为负；④gate 无机械阻断分支（只控本节披露文案），翻它不产生接入效果，且 rules.json 位于 data/long_history/config/ 下、改它触发只读红线，故 gate 维持 false。**禁止在未修复 skew 桶错位前把长窗分位接进投票链。**
 
 **07_scorecard.py**
 - v0.1.16(P5/N2+E7+E8): prepare 自算 momentum_decay（ret5−ret20/4，与 04 compute_derived 同公式）——04 只把该列写进 features_pct，features_history 无此列，score_momentum 原恒空跑；新增 score_box_amp/score_box_life 两维（幅度 hit=|实际振幅−band|/band≤0.3；时长无预测时 T+5 仍箱体、有预测时|实际剩余−预测|≤max(3,0.3×预测)），缺 box 列返回空表自动跳过；E8：cumulative 改复用 _dims（原硬编码五维漏 margin），detail 补 detail_margin/detail_box_amp/detail_box_life 三个 sheet
@@ -685,7 +751,7 @@ _自动生成时间：2026-12-24 22:58:10_
 - os: Windows 11
 - machine: AMD64
 - mem_total_gb: 63.6
-- mem_available_gb: 43.2
+- mem_available_gb: 39.1
 - cpu_cores: 8
 - cpu_threads: 16
 

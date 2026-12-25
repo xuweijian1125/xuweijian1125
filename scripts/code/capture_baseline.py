@@ -12,7 +12,6 @@ from __future__ import annotations
 import ast
 import json
 import sys
-import types
 from datetime import datetime
 from pathlib import Path
 
@@ -23,11 +22,27 @@ CURRENT_FILE = RELEASES_DIR / "current.txt"
 WORKSPACE_DIR = PROJECT_ROOT / "工作区"
 SNAPSHOTS_DIR = PROJECT_ROOT / "snapshots"
 
-BUSINESS_SCRIPTS = [
-    "00_validate.py", "02_compute_indicators.py", "03_spot_features.py",
-    "04_percentile.py", "05_validate_leadlag.py", "06_report.py",
-    "07_scorecard.py","05b_structure_validation.py", "run_all.py", "update_map.py",
-]
+# 基线白名单不再写死（v0.3.48）。
+# 原 BUSINESS_SCRIPTS 只有 10 项，06c/06r/06b/04b/04c 全部漏检 ——
+# 2026-12-25 实测：06c 改完后预检仍报「无问题」（假绿灯），
+# 因为基线里没有这个脚本，函数清单与 MODULE_INFO 两项校验直接跳过。
+# 现改为动态发现：凡 auto_version.is_business_script 认定的业务脚本全部纳入，
+# 判据与版本号递增共用同一真相源，新增业务脚本自动进基线，不会再漂移。
+# 另加两个无数字前缀、但确实参与版本管理的脚本。
+_VERSIONED_EXTRA_SCRIPTS = ["run_all.py", "update_map.py"]
+
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+from auto_version import is_business_script  # noqa: E402
+
+
+def _discover_scripts(code_dir: Path) -> list[str]:
+    """动态发现纳入基线的脚本名：业务脚本（判据同 auto_version）＋两个例外。"""
+    names = [p.name for p in sorted(code_dir.glob("*.py")) if is_business_script(p)]
+    for extra in _VERSIONED_EXTRA_SCRIPTS:
+        if extra not in names and (code_dir / extra).exists():
+            names.append(extra)
+    return names
 
 REPORT_ANCHORS = [
     "## A区：有自身期权的标的",
@@ -49,21 +64,52 @@ def _read_current() -> str:
     return CURRENT_FILE.read_text(encoding="utf-8").strip()
 
 
-def _load_module_info(script_path: Path) -> dict:
-    mod_name = f"_probe_{script_path.stem}"
+def _top_level_constants(tree: ast.Module) -> dict:
+    """收顶层字面量常量（用于解析 `"version": SCRIPT_VERSION` 这类引用形式）。"""
+    consts: dict = {}
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant):
+            for tgt in node.targets:
+                if isinstance(tgt, ast.Name):
+                    consts.setdefault(tgt.id, node.value.value)
+    return consts
+
+
+def _load_module_info(script_path: Path) -> tuple[dict, list[str]]:
+    """静态提取 MODULE_INFO：返回 (可解析字段, 键名有序清单)。
+
+    v0.3.48 起白名单从写死 10 项扩到全部业务脚本，扫描面变大；
+    继续用 exec 会在导入期触发各脚本顶层副作用 —— preflight_check 早已
+    因同一理由（「执行整个模块会触发副作用，如 02 的配置加载」）放弃 exec。
+    这里同样改静态 AST：只取 MODULE_INFO 字典的键清单与字面量可解析的值，
+    version 若是引用 SCRIPT_VERSION 的形式，回溯顶层常量字面量。
+    """
     try:
-        source = script_path.read_text(encoding="utf-8")
-        mod = types.ModuleType(mod_name)
-        mod.__file__ = str(script_path)
-        mod.__name__ = mod_name
-        sys.modules[mod_name] = mod
-        try:
-            exec(compile(source, str(script_path), "exec"), mod.__dict__)
-            return mod.__dict__.get("MODULE_INFO") or {}
-        finally:
-            sys.modules.pop(mod_name, None)
-    except Exception:
-        return {}
+        tree = ast.parse(script_path.read_text(encoding="utf-8"))
+    except (SyntaxError, OSError, UnicodeDecodeError):
+        return {}, []
+
+    info_node = None
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for tgt in node.targets:
+                if isinstance(tgt, ast.Name) and tgt.id == "MODULE_INFO":
+                    info_node = node.value
+    if not isinstance(info_node, ast.Dict):
+        return {}, []
+
+    consts = _top_level_constants(tree)
+    info: dict = {}
+    keys: list[str] = []
+    for k, v in zip(info_node.keys, info_node.values):
+        if not isinstance(k, ast.Constant) or not isinstance(k.value, str):
+            continue
+        keys.append(k.value)
+        if isinstance(v, ast.Constant):
+            info[k.value] = v.value
+        elif isinstance(v, ast.Name) and v.id in consts:
+            info[k.value] = consts[v.id]
+    return info, keys
 
 
 def _analyze_ast(path: Path) -> dict:
@@ -164,16 +210,18 @@ def main() -> int:
     print(f"[基线] 代码目录: releases/{current}/code/")
 
     scripts_data = {}
-    for name in BUSINESS_SCRIPTS:
+    names = _discover_scripts(code_dir)
+    print(f"[基线] 纳入脚本: {len(names)} 个（动态发现，判据同 auto_version.is_business_script）")
+    for name in names:
         p = code_dir / name
         if not p.exists():
             continue
         ast_info = _analyze_ast(p)
-        info = _load_module_info(p)
+        info, mi_keys = _load_module_info(p)
         scripts_data[name] = {
             "functions": ast_info["functions"],
             "module_info_version": info.get("version", ""),
-            "module_info_keys": sorted(info.keys()) if info else [],
+            "module_info_keys": mi_keys,
         }
         print(f"  {name}: {len(ast_info['functions'])} 函数, v{info.get('version', '?')}")
 
