@@ -164,3 +164,99 @@ def sync_changed_scripts(new_code_dir: Path, old_code_dir: Path) -> list[dict]:
         if info:
             results.append(info)
     return results
+
+
+# ---------------------------------------------------------------------------
+# 共享工具：preflight / postflight / capture_baseline 的单一真相源
+# ---------------------------------------------------------------------------
+# 这三处此前各写一份同类逻辑并发生口径漂移，造成两个「校验器自身不可信」缺陷：
+#   ① postflight 用 max(≠current) 选版本 —— current 已是最高版时会选中更旧的
+#      版本并跑出「验证通过」，实测选中 v0.3.46 而 current 是 v0.3.47；
+#   ② preflight 用 exec 加载 MODULE_INFO —— 「只读预检」会真实触发导入期副作用
+#      （06_report.py 顶层调 get_latest_reports_dir() → paths._ensure_dir → mkdir）。
+# 统一收敛到本模块的理由：它是工具脚本（无数字前缀、无 SCRIPT_VERSION），改它
+# 不烧业务版本号；且它本就是「版本号规则」的真相源，版本选择规则天然属于它。
+
+
+def parse_release_name(name: str) -> tuple:
+    """把 releases/ 目录名（如 "v0.3.47"）解析为可比较元组。
+
+    与 sync_file 内部用的 _ver_tuple 同源，只多剥一个 "v" 前缀
+    （_ver_tuple 直接吃 "v0.3.47" 会因 int("v0") 失败而退化成 (0,)）。
+    """
+    return _ver_tuple(name.lstrip("v"))
+
+
+def find_pending_release(releases_dir: Path, current: str) -> str:
+    """选出「待校验的新版本」：严格大于 current 的版本目录中取最小者。
+
+    preflight_check 与 postflight_check 必须共用本函数，禁止各自再实现一份。
+    没有更高版本时返回 ""，由调用方明确报错 —— 绝不回落到更旧的版本，
+    否则会对旧代码跑校验并报「通过」（假绿灯）。
+    """
+    if not current or not releases_dir.exists():
+        return ""
+    cur_key = parse_release_name(current)
+    candidates: list[tuple] = []
+    for d in releases_dir.iterdir():
+        if not d.is_dir() or not d.name.startswith("v") or d.name == current:
+            continue
+        key = parse_release_name(d.name)
+        if key > cur_key:
+            candidates.append((key, d.name))
+    if not candidates:
+        return ""
+    return min(candidates)[1]
+
+
+def top_level_constants(tree: ast.Module) -> dict:
+    """收顶层字面量常量（用于解析 `"version": SCRIPT_VERSION` 这类引用形式）。"""
+    consts: dict = {}
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant):
+            for tgt in node.targets:
+                if isinstance(tgt, ast.Name):
+                    consts.setdefault(tgt.id, node.value.value)
+    return consts
+
+
+def load_module_info_static(script_path: Path) -> tuple[dict, list[str]]:
+    """静态提取 MODULE_INFO：返回 (可解析字段, 键名有序清单)。绝不 exec。
+
+    扫描面是全部业务脚本，exec 会在导入期触发各脚本顶层副作用
+    （06_report.py 顶层 get_latest_reports_dir() → paths._ensure_dir → mkdir，
+    实测「只读预检」真的建了目录）。这里只做 AST：取 MODULE_INFO 字典的键清单
+    与字面量可解析的值；version 若是引用 SCRIPT_VERSION 的形式，回溯顶层常量。
+
+    读不到（文件缺失 / 语法错误 / 无 MODULE_INFO）返回 ({}, [])，不抛异常。
+
+    ★用 utf-8-sig 读：本仓库确实存在带 BOM 的 .py（实测 capture_baseline.py、
+    export_structure.py），BOM 会让 ast.parse 抛
+    「invalid non-printable character U+FEFF」而被这里吞成「该脚本无 MODULE_INFO」。
+    """
+    try:
+        tree = ast.parse(script_path.read_text(encoding="utf-8-sig"))
+    except (SyntaxError, OSError, UnicodeDecodeError, ValueError):
+        return {}, []
+
+    info_node = None
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for tgt in node.targets:
+                if isinstance(tgt, ast.Name) and tgt.id == "MODULE_INFO":
+                    info_node = node.value
+    if not isinstance(info_node, ast.Dict):
+        return {}, []
+
+    consts = top_level_constants(tree)
+    info: dict = {}
+    keys: list[str] = []
+    for k, v in zip(info_node.keys, info_node.values):
+        if not isinstance(k, ast.Constant) or not isinstance(k.value, str):
+            continue
+        keys.append(k.value)
+        if isinstance(v, ast.Constant):
+            info[k.value] = v.value
+        elif isinstance(v, ast.Name) and v.id in consts:
+            info[k.value] = consts[v.id]
+    return info, keys

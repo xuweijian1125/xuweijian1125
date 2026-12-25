@@ -33,7 +33,10 @@ _VERSIONED_EXTRA_SCRIPTS = ["run_all.py", "update_map.py"]
 
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
-from auto_version import is_business_script  # noqa: E402
+from auto_version import (  # noqa: E402
+    is_business_script,
+    load_module_info_static,
+)
 
 
 def _discover_scripts(code_dir: Path) -> list[str]:
@@ -44,15 +47,29 @@ def _discover_scripts(code_dir: Path) -> list[str]:
             names.append(extra)
     return names
 
+
+# 日报锚点：postflight 用这份清单确认新版 06_report 仍渲染出同样的骨架。
+# 2026-12-25 按真实日报（676 行）与源码逐条核实在场性后重建，剔除 3 条：
+#   ① "**天气解读**"      —— v0.5.0 已删除该层（06_report.py MODULE_INFO 记载
+#                            「天气解读层已删除（纯复述）」），日报里早已不存在；
+#   ② "**代理传导（未验证）**" —— 06_report.py:1060 在 `if pd.notna(proxy_n) and proxy_n > 0`
+#                            条件内，某天全无代理标的就永久误报；
+#   ③ "## 结构标签汇总"   —— :1132 `if df.empty: return` 那一支不 append，同属条件性渲染。
+# 另修正 1 条：B区标题实际已扩写为「…行业/主题/商品ETF 与指数旁证」（:1019），
+# 故改用**前缀**匹配，标题再扩写也不会又腐烂。「## 数据说明」同理用前缀
+# （data_note.py:53 是「## 数据说明（估算与缺失披露）」、06_report.py:1837 是「## 数据说明」）。
+# 新增 2 条无条件渲染的骨架：「## AI 阅读协议」(:1809)、「## 利率口径说明」(:1827，
+# risk_free.py:407 与 except 分支两处都写)。
 REPORT_ANCHORS = [
     "## A区：有自身期权的标的",
-    "## B区：无自身期权的行业/主题ETF",
+    "## B区：无自身期权的行业/主题",
     "**近忧（近月）**",
     "**远虑（远月）**",
     "**伏笔（背离）**",
     "**分位（未验证）**",
-    "**天气解读**",
-    "**代理传导（未验证）**",
+    "## AI 阅读协议",
+    "## 利率口径说明",
+    "## 数据说明",
     "## 附录：背离模式说明",
     "## 附录：术语速查",
 ]
@@ -62,54 +79,6 @@ def _read_current() -> str:
     if not CURRENT_FILE.exists():
         return ""
     return CURRENT_FILE.read_text(encoding="utf-8").strip()
-
-
-def _top_level_constants(tree: ast.Module) -> dict:
-    """收顶层字面量常量（用于解析 `"version": SCRIPT_VERSION` 这类引用形式）。"""
-    consts: dict = {}
-    for node in tree.body:
-        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant):
-            for tgt in node.targets:
-                if isinstance(tgt, ast.Name):
-                    consts.setdefault(tgt.id, node.value.value)
-    return consts
-
-
-def _load_module_info(script_path: Path) -> tuple[dict, list[str]]:
-    """静态提取 MODULE_INFO：返回 (可解析字段, 键名有序清单)。
-
-    v0.3.48 起白名单从写死 10 项扩到全部业务脚本，扫描面变大；
-    继续用 exec 会在导入期触发各脚本顶层副作用 —— preflight_check 早已
-    因同一理由（「执行整个模块会触发副作用，如 02 的配置加载」）放弃 exec。
-    这里同样改静态 AST：只取 MODULE_INFO 字典的键清单与字面量可解析的值，
-    version 若是引用 SCRIPT_VERSION 的形式，回溯顶层常量字面量。
-    """
-    try:
-        tree = ast.parse(script_path.read_text(encoding="utf-8"))
-    except (SyntaxError, OSError, UnicodeDecodeError):
-        return {}, []
-
-    info_node = None
-    for node in tree.body:
-        if isinstance(node, ast.Assign):
-            for tgt in node.targets:
-                if isinstance(tgt, ast.Name) and tgt.id == "MODULE_INFO":
-                    info_node = node.value
-    if not isinstance(info_node, ast.Dict):
-        return {}, []
-
-    consts = _top_level_constants(tree)
-    info: dict = {}
-    keys: list[str] = []
-    for k, v in zip(info_node.keys, info_node.values):
-        if not isinstance(k, ast.Constant) or not isinstance(k.value, str):
-            continue
-        keys.append(k.value)
-        if isinstance(v, ast.Constant):
-            info[k.value] = v.value
-        elif isinstance(v, ast.Name) and v.id in consts:
-            info[k.value] = consts[v.id]
-    return info, keys
 
 
 def _analyze_ast(path: Path) -> dict:
@@ -148,7 +117,25 @@ def _parquet_summary(scripts_root: Path) -> dict:
 
 
 def _extract_anchors(report_text: str) -> list[str]:
-    return [a for a in REPORT_ANCHORS if a in report_text]
+    """只返回当前日报真在场的锚点，并对缺失锚点显式告警。
+
+    基线必须只收录在场锚点：若把不存在的锚点写进基线，postflight 必然
+    判「锚点丢失」而永久红灯。
+
+    ★缺失必须打印警告。此前是一行列表推导静默丢弃，导致 REPORT_ANCHORS
+    腐烂 2 条（B区标题已扩写、「天气解读」v0.5.0 已删除）数月无人察觉，
+    基线从 10 条缩到 8 条而全链照常绿 —— 校验能力无声缩水正是这里造成的。
+    """
+    present = [a for a in REPORT_ANCHORS if a in report_text]
+    missing = [a for a in REPORT_ANCHORS if a not in report_text]
+    if missing:
+        print(f"[警告] {len(missing)} 个锚点在当前日报中未找到"
+              f"（基线只收录在场的 {len(present)} 个）：")
+        for a in missing:
+            print(f"  - {a}")
+        print("  → 若是有意重构（标题改写/章节删除）请同步更新 REPORT_ANCHORS；")
+        print("    若并非有意，则是日报骨架回归，必须先修复再采集基线。")
+    return present
 
 
 def _render_report(data: dict) -> str:
@@ -217,7 +204,7 @@ def main() -> int:
         if not p.exists():
             continue
         ast_info = _analyze_ast(p)
-        info, mi_keys = _load_module_info(p)
+        info, mi_keys = load_module_info_static(p)
         scripts_data[name] = {
             "functions": ast_info["functions"],
             "module_info_version": info.get("version", ""),

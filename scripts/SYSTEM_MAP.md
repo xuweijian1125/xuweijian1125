@@ -205,6 +205,9 @@
 
 格式：`[日期][脚本] 坑描述 → 预防措施`
 
+- [2026-12-25][postflight_check] ★**校验器自己不可信：`_find_target_version()` 用 `max(≠current)`，current 已是最高版时会选中一个更旧版本去校验并报绿灯**。实证：current=v0.3.47 时 postflight 输出「所有锚点都在 RC=0」，但它校验的是 **v0.3.46**，不是在役版本。→ 根因不是笔误，而是**同一段版本选择逻辑在 preflight（正确写法：只收 `key > cur_key` 再取 min）与 postflight 各写一份后漂移**。已把版本选择收敛到单一真相源 `auto_version.find_pending_release()`（严格大于 current 取最小、无则返回 `""` 绝不回落旧版），两个校验器都改为委托。★**看到校验器「通过」而与自己掌握的事实矛盾时，第一反应必须是怀疑校验器本身失效，而不是相信绿灯**。
+- [2026-12-25][preflight_check] ★**「只读预检」用 `exec(compile(source,...))` 加载 MODULE_INFO，真实触发导入期副作用**（`06_report.py:66` 顶层 `get_latest_reports_dir()` → `paths._ensure_dir` → mkdir）。★同文件 `_load_script_version` 的 docstring 明写「刻意不用 exec：执行整个模块会触发副作用」⇒ **同一份代码自相矛盾**。→ 改用 `auto_version.load_module_info_static()` 静态 AST 提取，绝不 exec。守护测试 `test_checker_never_execs_target_module`（AST 扫三脚本零 exec）+ `test_static_module_info_has_no_import_side_effect`（顶层写盘标记文件必须不存在）。
+- [2026-12-25][capture_baseline] ★**`_extract_anchors()` 用列表推导 `[a for a in ANCHORS if a in text]` 静默丢弃缺失项，锚点腐烂数月无人察觉**。清单 10 条实测基线只收录 **8 条**（`**天气解读**` 在 06 v0.5.0 已删该层、B区标题已扩写），而 `tests/` 对 `REPORT_ANCHORS`/`_extract_anchors` **零引用** = 腐烂的机制性原因。→ ①缺失锚点改为**打印告警**逐条列出；②清单收紧为「只收录无条件渲染的骨架锚点」，剔除条件性锚点（`**代理传导（未验证）**` 在 `if proxy_n>0` 内、`## 结构标签汇总` 在 `if df.empty: return` 那一支不 append），它们会在某天数据缺失时永久误报；③加 22 项守护测试锁每条锚点都能在源码找到字面量。★**带 BOM 的 .py（本仓 `capture_baseline.py`/`export_structure.py`）用 `utf-8` 读会把 BOM 留首字符致 `ast.parse` 抛 `U+FEFF` 被 except 吞成「无 MODULE_INFO」——解析仓库源码一律 `utf-8-sig`**。
 - [2026-12-25][capture_baseline] ★**基线白名单写死 10 项，预检对未收录脚本报假绿灯（比报错更危险）**。`BUSINESS_SCRIPTS` 是硬编码列表，`06c`/`06r`/`06b`/`04b`/`04c` 全不在内 ⇒ 预检的「函数清单」与「MODULE_INFO 完整性」两项校验**直接跳过**这些脚本。实证：06c 新增两个函数后跑预检得到 `[通过] 无问题 RC=0`，**连一条新增函数警告都没有**。→ 已改为**动态发现**，判据复用 `auto_version.is_business_script`（`^\d\d[a-z]?_.*\.py$`）+ 例外表 `_VERSIONED_EXTRA_SCRIPTS`，与版本号递增共用同一真相源；纳入脚本 10 → 15。★**看到预检「无问题」但自己明明加了函数，第一反应必须是怀疑基线没覆盖到，而不是相信绿灯**。`_load_module_info` 同时从 `exec` 改为静态 AST 提取——扫描面扩大后 exec 会在导入期触发各脚本顶层副作用（`preflight_check` 早已因同一理由放弃 exec）。
 - [2026-12-25][tests] ★**`ast.walk(函数节点)` 会连嵌套函数一起扫，把正确代码判成失败**（136 号「锁实现细节」教训重演）。守护测试要锁「`run()` 只 return 0」，用 `ast.walk(run_node)` 抓到嵌套 `_rec` 里的裸 `return`（返回 `None`、无人使用、完全正确）⇒ AssertionError。→ 遍历须停在函数边界：`_walk_excluding_nested()` 遇 `FunctionDef`/`AsyncFunctionDef`/`Lambda` 即不深入。★同类风险遍布 AST 守护测试——凡断言「某函数内不得出现 X」，先想清楚嵌套函数算不算。
 - [2026-12-25][verify_*] **判定分支打印「总体: 通过」后忘记 `return`，会掉进后续校验被改判失败**。`verify_card_status.py` 的 `skipped` 分支缺 return，继续走产物核验因 `bytes=0` 返回 1 ⇒ 每月到期日、历史不足 2 日等设计内跳过让**体检天天报红**；且 `run_checks` 取首个「总体:」行会显示「通过」却 RC≠0，自相矛盾。→ 每个判定分支写完立即确认是否 return；守护测试须覆盖「通过态返回码确为 0」而不只看打印文本。
@@ -408,7 +411,7 @@
 <!-- AUTO_START：以下由 update_map.py 自动生成，勿手动修改 -->
 
 
-_自动生成时间：2026-12-25 17:58:39_
+_自动生成时间：2026-12-25 19:39:39_
 
 ### 模块清单
 
@@ -751,7 +754,7 @@ _自动生成时间：2026-12-25 17:58:39_
 - os: Windows 11
 - machine: AMD64
 - mem_total_gb: 63.6
-- mem_available_gb: 39.1
+- mem_available_gb: 38.7
 - cpu_cores: 8
 - cpu_threads: 16
 

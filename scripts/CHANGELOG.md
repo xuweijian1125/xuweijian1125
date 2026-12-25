@@ -5,6 +5,101 @@
 > 数据状态：短历史 34 个交易日（2026-11-09 起，最新 2026-12-24），6 标的；利率真实性 100%（34/34）；长历史观测层 IV 20150209→20261222（2883 交易日，asof 20261222）+ PCR 20150209→20261223（2884 交易日，asof 20261221/20261223 混合），均为冻结快照
 > 数据新鲜度由「下载两融.bat / 下载指数权重.bat / 09:30定时任务」负责；「一键运行.bat」只消费缓存出报告
 
+## 批次1-P0：校验器自身不可信三缺陷根治（2026-12-25，工具脚本，不涉及版本号）
+
+来源：用户「全量扫描下目前系统还有什么环节有缺失上下游没有闭环和产物无消费的地方，然后汇总之后再进行问题排序按照顺序依次批准执行」→ 扫描产出批次表，批次1-P0 为最高优先级。
+
+**本批不改任何业务脚本、不烧版本号**（current 仍 v0.3.47）。四个改动文件全是工具脚本（无数字前缀、无 `SCRIPT_VERSION`），按既有口径「直接编辑 `code/` + `cp -p` 同步 `releases/<current>/code/`」发布，不走增量声明。
+
+### 一、三个缺陷的共同病灶：校验器自己不可信
+
+前几批一直在修「业务脚本静默失败」（批6 空值闸、批7 无对照态、批8-C 前置 fail-soft 账本）。本批把同一条纪律推广到**工具层**：校验器给出的绿灯，本身也可能失效。三个缺陷全部属于「校验器失效却报通过」，比报错更危险。
+
+| 编号 | 缺陷 | 实证 |
+|---|---|---|
+| **P0-1** | `postflight_check._find_target_version()` 原实现是 `max(d.name for d in RELEASES_DIR.iterdir() if d.name != current)` ⇒ **current 已是最高版本时，它会选中一个更旧的版本**，对旧代码跑校验并报「验证通过」 | 修复前在 current=v0.3.47 时实跑 postflight，输出 `所有锚点都在 RC=0`，但它校验的是 **v0.3.46**，不是在役的 v0.3.47 |
+| **P0-2** | `preflight_check._load_module_info()` 用 `types.ModuleType` + `exec(compile(source,...))` ⇒ 「只读预检」真实触发导入期副作用 | `06_report.py:66` 顶层 `get_latest_reports_dir()` → `paths._ensure_dir` → **mkdir**；★同文件 `_load_script_version` 的 docstring 明写「刻意不用 exec：执行整个模块会触发副作用」⇒ **同一份代码自相矛盾** |
+| **P0-3** | `capture_baseline.REPORT_ANCHORS` 已腐烂 2 条，而 `_extract_anchors()` 用 `[a for a in REPORT_ANCHORS if a in report_text]` **静默丢弃**缺失项 ⇒ 基线无声缩水，全链照常绿 | 清单 10 条，基线实测只收录 **8 条**；`**天气解读**` 在 06 v0.5.0 已删该层、B区标题已扩写。★`tests/` 对 `REPORT_ANCHORS`/`_extract_anchors` **零引用** = 腐烂数月无人察觉的机制性原因 |
+
+★P0-1 的根因不是笔误，而是**同一段版本选择逻辑在 preflight 与 postflight 各写一份后漂移**：`preflight_check:52-66` 一直是正确写法（只收 `key > cur_key` 再取 min），`postflight_check` 却写成了 `max(≠current)`。
+
+### 二、修法：单一真相源收敛到 `auto_version.py`
+
+选 `auto_version.py` 作落点的三条判据：① 它是工具脚本（无数字前缀、无 `SCRIPT_VERSION`）⇒ 改它不烧版本号；② `capture_baseline.py` 已有 `sys.path.insert(0, str(SCRIPT_DIR))` + `from auto_version import is_business_script` 的现成 import 路径；③ 内部已有 `_ver_tuple()` 可复用。
+
+新增四个共享函数：
+
+- `parse_release_name(name)` —— ★`_ver_tuple("v0.3.47")` 会因 `int("v0")` 抛 `ValueError` 走兜底退化成 `(0,)`，故先 `.lstrip("v")`
+- `find_pending_release(releases_dir, current)` —— 严格大于 current 的版本目录中取最小者；**无则返回 `""`，绝不回落旧版本**（P0-1 的正解）
+- `top_level_constants(tree)` —— 收顶层字面量，供静态解析回溯 `"version": SCRIPT_VERSION` 这类引用形式
+- `load_module_info_static(path) -> (dict, list[str])` —— 静态 AST 提取 `MODULE_INFO`，**绝不 exec**
+
+三个消费方全部改为委托：`preflight_check`（删 `import types`、删本地 `_parse_version`、`_find_target_version` 与 `_load_module_info` 双双委托）、`postflight_check`（同样删本地 `_parse_version`、委托共享 finder，并把「无更高版本」的消息从静默通过改为 `[跳过] 没有比 current（…）更高的版本，当前已是最新，无需验证`）、`capture_baseline`（删掉约 46 行与 `auto_version` 重复的 `_top_level_constants`/`_load_module_info`）。grep 确认 `tests/` 对 `_parse_version`/`_ver_tuple` 零引用，统一安全。
+
+### 三、锚点清单 10 → 11 条（逐条核实在场性与「无条件渲染」）
+
+判定标准收紧为**只收录无条件渲染的骨架锚点**——条件性锚点会在某天数据缺失时永久误报，等于把「数据没到」误判成「日报回归」。
+
+- **保留 6 条**：A区标题（`06_report.py:907`）、四个组内标签 `**近忧（近月）**`(:939) / `**远虑（远月）**`(:944) / `**伏笔（背离）**`(:992) / `**分位（未验证）**`(:997)、两个附录(:1848 / :1856)
+- **改为前缀匹配 2 条**：`## B区：无自身期权的行业/主题`（实际 :1019 已扩写成「…行业/主题/商品ETF 与指数旁证」，用前缀防再腐烂）；`## 数据说明`（`common/data_note.py:53` 是「## 数据说明（估算与缺失披露）」、`06_report.py:1837` 是「## 数据说明」，两处字面量不同但共享前缀）
+- **新增 3 条**：`## AI 阅读协议`(:1809 无条件)、`## 利率口径说明`（`common/risk_free.py:407` 与 `06_report.py:1827` 的 try/except **两个分支都写**，故无条件）
+- **剔除 3 条**：`**天气解读**`（06 v0.5.0 已删该层）；`**代理传导（未验证）**`（`:1060` 在 `if pd.notna(proxy_n) and proxy_n > 0` 内 = **条件性**，某天全无代理标的即永久误报）；`## 结构标签汇总`（`:1132-1133 if df.empty: return` 那一支不 append = **条件性**）
+
+同时 `_extract_anchors()` 从静默过滤改为**打印告警**：缺失锚点会逐条列出，并提示「若是有意重构请同步更新 REPORT_ANCHORS；若并非有意，则是日报骨架回归」。返回值仍只含在场项（不改变基线语义，只把信息暴露出来）。
+
+### 四、★本批踩到的新坑：仓库存在带 BOM 的 .py
+
+实测全仓只有 2 个文件带 UTF-8 BOM：`code/capture_baseline.py`、`code/export_structure.py`（既有状态，非本批引入）。用 `read_text(encoding="utf-8")` 会把 BOM 留在首字符 ⇒ `ast.parse` 抛 `SyntaxError: invalid non-printable character U+FEFF` ⇒ 被 `load_module_info_static` 的 except 吞成「该脚本无 MODULE_INFO」——**又是一次静默降级，正是本批在修的病灶类型**。
+
+修复：解析仓库内 .py 源码一律用 **`utf-8-sig`**（`load_module_info_static` 内 + 测试的 `_read_source` helper 两处）。★教训：**跨文件的编码约定要一次性扫全**，本批第一次只改了生产代码，测试自己的 helper 仍用 utf-8，导致 2 项失败复现。
+
+### 五、守护测试：新建 `tests/test_report_anchors.py`（22 项）
+
+把三个缺陷各自锁死，并锁住「不得再各写一份」这条结构约束：
+
+- **P0-1 锁**：`test_pending_release_never_falls_back_to_older`（current 最高时返回 `""`）、`test_pending_release_picks_smallest_higher`、`test_parse_release_name_handles_v_prefix`（含 `v0.3.9 < v0.3.10` 的**数值序**断言，防字符串序回归）、参数化 `test_checker_finder_delegates`（monkeypatch `RELEASES_DIR` + `_read_current`，端到端验两个校验器行为一致）
+- **P0-2 锁**：参数化 `test_checker_never_execs_target_module`（AST 扫 preflight/postflight/capture_baseline 三个文件，**零 `exec` 调用**）、`test_static_module_info_has_no_import_side_effect`（静态解析后目标模块的顶层写盘标记文件必须不存在）、`test_static_module_info_reads_reference_form`（能回溯 `"version": SCRIPT_VERSION`）、`test_static_module_info_never_raises`（读不到返回 `({}, [])` 而不抛）
+- **P0-3 锁**：`test_anchors_all_exist_in_source`（★核心防线——每条锚点都必须能在 `06_report.py`/`common/*.py` 源码里找到字面量）、`test_anchors_no_duplicate_or_empty`、`test_deleted_anchor_must_not_revive`（`**天气解读**` 不得复活）、`test_conditional_anchors_excluded`（两个条件性锚点不得进清单）、`test_anchor_count_is_the_audited_set`（锁 11 条规模，增删必须显式改测试）、`test_extract_anchors_warns_on_missing` / `_silent_when_all_present`、`test_both_checkers_use_shared_finder`（两校验器**不得再定义自己的 `_parse_version`**）、`test_baseline_delegates_shared_parser`
+
+★pytest 夹具作用域坑：conftest 的 `script_loader` 是 **function-scoped**，任何 `scope="module"` 的夹具请求它会触发 `ScopeMismatch`。新夹具 `cb` 必须保持 function scope。
+
+### 六、验证取证
+
+| 环节 | 结果 |
+|---|---|
+| `py_compile` | 四个文件全 OK |
+| 守护测试 | `tests/test_report_anchors.py` **22 项全绿**（经两轮修复：utf-8-sig、夹具 scope） |
+| `cp -p` 同步 | `releases/v0.3.47/code/` 四文件 md5 与 `code/` 逐一一致 |
+| 基线重捕 | RC=0，纳入脚本 **15 个**，★**report_anchors 8 → 11 条** |
+| 锚点源码在场性 | 11 条全部命中；三个剔除项确认已不在清单 |
+| preflight | RC=2「没有待预检的新版本」= 正确（current 已是最高版） |
+| **postflight** | RC=2「**没有比 current（v0.3.47）更高的版本，当前已是最新，无需验证**」= ★**P0-1 修复取证**（修复前此处是选中 v0.3.46 的绿灯） |
+| `run_checks` | **7/9**，功能测试 **791 → 813 项** |
+| 改前备份 | `工作区/备份_批次1_20261225/baseline_LATEST.json` |
+
+### 七、★顺带发现的第 4 个独立缺陷：利率「每日窗口期」系统性误报（未修，待批准）
+
+体检 7/9 的两项失败同源，且**与本批零耦合**（`git status` 只有那 4 个工具脚本 M + 1 个新增测试；grep 确认利率链路 `verify_rate_consistency.py` / `02_compute_indicators.py` / `common/risk_free.py` 完全不引用本批改动的任何文件）。
+
+证据链：
+1. `data/rates/risk_free_20261225.json`：`status=estimated`、`rate_used_pct=0.0`、`fetch_class=not_published`、note「中债曲线尚未到发布时间（当日傍晚发布），正常等待，采用系统估算理论利率」
+2. 对照昨日 `risk_free_20261224.json`：`status=verified`、`rate_used_pct=1.0431`、chinabond + shibor + validation 齐全
+3. 兜底来源 `common/risk_free.py:233-239 _estimated_rate()` 读 `config/settings.json:36` 的 `pricing.risk_free_rate`，而该值 **= 0.0**（注释称「零利率近似」）⇒ **估算兜底恒为 0**
+4. 实测三日产物 `rf_used`：`2026-12-23 [0.010424]`、`-12-24 [0.010431]`、**`-12-25 [0.0]`**（该 parquet 今日 18:09 生成，早于本批改动）
+5. `tests/verify_rate_consistency.py:45-50 _latest_date()` 取 `indicators_*.parquet` **最新一个**，`:91-97` 判 `abs(used) < 1e-12` → 失败；连带 `tests/test_roadmap_audit_fixes.py:99-105 test_rate_verify_script_runs` 子进程跑同一脚本 → `assert returncode == 0` 失败
+
+**定性**：当天中债曲线傍晚才发布，白天跑体检拿「当天」做硬校验必红，傍晚重跑日链才变绿——**属每日窗口期的系统性误报**，本批之前就存在。它同时也是「把设计内正常中间态判成故障」的第 4 例，与 P0-1/P0-2/P0-3 同类病。建议与批次1-P1（`run_all.py:165-187` 利率抓取失败只 warning 不阻断、不进完整性门禁，违反「原始数据 100% 完整」红线）**合并设计**：区分「未到发布时间」与「已过发布时间仍缺」两种语义，前者降级提示、后者才阻断。
+
+### 八、本批不做
+
+- 不改 `run_all.py` 利率阻断语义（批次1-P1）
+- 不做 postflight 扩围覆盖 06b/06c/06r 与产物非空校验（批次3 = 批8-C 主体）
+- 不动态化 `export_structure.py:26 BUSINESS_SCRIPTS`、不修 `update_map.py:18-20` 不认 env 致 SYSTEM_MAP 两份分叉（批次2）
+- 不修 MODULE_INFO outputs 路径说谎、不固化 06c 脚注「待用户确认参数」（批次4）
+- 不修 `contract_map` 停 `20261209`、不给 `06c.run()` 补「磁盘字节 ≥ 账本字节」校验（批次5）
+
+---
+
 ## 批8-C 前置：解读卡 fail-soft 根治 + 基线白名单漏检修复（2026-12-25，v0.3.47，06c v0.1.1 → v0.1.2）
 
 来源：用户「解决 06c 的 fail-soft 问题」。这是批8-C（postflight 全覆盖）的前置阻塞项。

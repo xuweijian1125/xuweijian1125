@@ -15,7 +15,6 @@ import ast
 import json
 import py_compile
 import sys
-import types
 from datetime import datetime
 from pathlib import Path
 
@@ -25,6 +24,16 @@ RELEASES_DIR = PROJECT_ROOT / "releases"
 CURRENT_FILE = RELEASES_DIR / "current.txt"
 SNAPSHOTS_DIR = PROJECT_ROOT / "snapshots"
 WORKSPACE_DIR = PROJECT_ROOT / "工作区"
+
+# 版本选择规则与 MODULE_INFO 解析统一取自 auto_version（单一真相源）。
+# 此前本文件与 postflight_check 各写一份 _parse_version/_find_target_version，
+# 口径漂移导致 postflight 在 current 已是最高版时选中更旧版本并报「通过」。
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+from auto_version import (  # noqa: E402
+    find_pending_release,
+    load_module_info_static,
+)
 
 
 def _read_current() -> str:
@@ -40,30 +49,9 @@ def _load_baseline() -> dict:
     return json.loads(p.read_text(encoding="utf-8"))
 
 
-def _parse_version(v: str) -> tuple:
-    body = v.lstrip("v")
-    parts = body.split(".")
-    try:
-        return tuple(int(p) for p in parts)
-    except ValueError:
-        return (0,)
-
-
 def _find_target_version() -> str:
-    current = _read_current()
-    if not current:
-        return ""
-    cur_key = _parse_version(current)
-    candidates = []
-    for d in RELEASES_DIR.iterdir():
-        if not d.is_dir() or not d.name.startswith("v") or d.name == current:
-            continue
-        key = _parse_version(d.name)
-        if key > cur_key:
-            candidates.append((key, d.name))
-    if not candidates:
-        return ""
-    return min(candidates)[1]
+    """待预检的新版本：严格大于 current 的最小者。委托 auto_version。"""
+    return find_pending_release(RELEASES_DIR, _read_current())
 
 
 def _analyze_functions(path: Path) -> set[str]:
@@ -75,20 +63,14 @@ def _analyze_functions(path: Path) -> set[str]:
 
 
 def _load_module_info(script_path: Path) -> dict:
-    mod_name = f"_probe_{script_path.stem}"
-    try:
-        source = script_path.read_text(encoding="utf-8")
-        mod = types.ModuleType(mod_name)
-        mod.__file__ = str(script_path)
-        mod.__name__ = mod_name
-        sys.modules[mod_name] = mod
-        try:
-            exec(compile(source, str(script_path), "exec"), mod.__dict__)
-            return mod.__dict__.get("MODULE_INFO") or {}
-        finally:
-            sys.modules.pop(mod_name, None)
-    except Exception:
-        return {}
+    """静态读取 MODULE_INFO（AST，不执行脚本）。委托 auto_version。
+
+    此前本函数用 exec 编译并执行整个目标模块。副作用实证：
+    06_report.py:66 顶层调 get_latest_reports_dir() → paths._ensure_dir → mkdir，
+    于是「只读预检」会真实创建目录。同文件的 _load_script_version 早已因同一
+    理由（docstring 明写「刻意不用 exec」）放弃 exec，属自相矛盾。
+    """
+    return load_module_info_static(script_path)[0]
 
 
 def _load_script_version(script_path: Path) -> str:

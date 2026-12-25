@@ -25,6 +25,13 @@ SNAPSHOTS_DIR = PROJECT_ROOT / "snapshots"
 WORKSPACE_DIR = PROJECT_ROOT / "工作区"
 VERIFY_TMP = PROJECT_ROOT / "verify_tmp"
 
+# 版本选择规则统一取自 auto_version（单一真相源）。
+# 此前本文件写 max(≠current)：current 已是最高版时会选中更旧的版本，
+# 于是「验证通过」校验的其实是旧代码（实测 current=v0.3.47 时选中 v0.3.46）。
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+from auto_version import find_pending_release  # noqa: E402
+
 
 def _read_current() -> str:
     if not CURRENT_FILE.exists():
@@ -39,24 +46,9 @@ def _load_baseline() -> dict:
     return json.loads(p.read_text(encoding="utf-8"))
 
 
-def _parse_version(v: str) -> tuple:
-    body = v.lstrip("v")
-    parts = body.split(".")
-    try:
-        return tuple(int(p) for p in parts)
-    except ValueError:
-        return (0,)
-
-
 def _find_target_version() -> str:
-    current = _read_current()
-    candidates = [
-        d.name for d in RELEASES_DIR.iterdir()
-        if d.is_dir() and d.name.startswith("v") and d.name != current
-    ]
-    if not candidates:
-        return ""
-    return max(candidates, key=_parse_version)
+    """待验证的新版本：严格大于 current 的最小者。委托 auto_version。"""
+    return find_pending_release(RELEASES_DIR, _read_current())
 
 
 def _latest_data_date() -> str:
@@ -83,7 +75,10 @@ def main() -> int:
 
     target = _find_target_version()
     if not target:
-        print("[错误] 没有待验证的新版本")
+        # 修复后这才是正确路径：releases/ 下没有比 current 更高的版本，
+        # 说明当前在役版本已是最新、无需验证。此前本函数会退回去选 max(≠current)
+        # 即更旧的版本，跑出「验证通过」的假绿灯。
+        print(f"[跳过] 没有比 current（{_read_current() or '未设置'}）更高的版本，当前已是最新，无需验证")
         return 2
 
     report_06 = RELEASES_DIR / target / "code" / "06_report.py"
