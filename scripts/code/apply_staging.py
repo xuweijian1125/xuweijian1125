@@ -7,6 +7,11 @@
 两者都有 → 报错，不允许混用。
 应用成功后，06_改动声明.json 重置为模板。
 
+声明 schema（v1.3 起支持多文件）：
+  新版：{"mode": "incremental", "files": [{"target": "x.py", "operations": [...]}, ...]}
+  旧版：{"target": "x.py", "mode": "incremental", "operations": [...]}  ← 仍兼容，自动升级
+一次声明可跨多个文件，整批只吃一个版本号；旧版单文件格式原样可用。
+
 产物：releases/v新版本/
 """
 
@@ -41,7 +46,43 @@ def _next_version(current: str) -> str:
     return f"{current}_next"
 
 
-def _read_changes() -> dict | None:
+def _normalize_changes(data: dict) -> list[dict]:
+    """把声明统一成 files 列表。
+
+    新版：{"mode": "incremental", "files": [{target, operations}, ...]}
+    旧版：{"target": "x.py", "operations": [...]}  ← 自动升级
+    两版共存（顶层既有 target 又有 files）视为写错，直接报错，
+    避免同一批里同一文件被打两次。
+    """
+    if not isinstance(data, dict):
+        raise ValueError("声明文件格式错误：顶层应为对象")
+
+    has_legacy = bool(data.get("target")) or bool(data.get("operations"))
+    files = data.get("files")
+
+    if files is not None and has_legacy:
+        raise ValueError(
+            "声明文件同时含旧版顶层 target/operations 与新版 files，不允许混用；"
+            "请把旧版内容并入 files 数组"
+        )
+
+    if files is not None:
+        if not isinstance(files, list):
+            raise ValueError("声明文件的 files 字段应为数组")
+        return files
+
+    # 旧版单文件格式 → 包装成单元素列表
+    if has_legacy:
+        return [{
+            "target": data.get("target", ""),
+            "operations": data.get("operations", []),
+        }]
+
+    return []
+
+
+def _read_changes() -> list[dict] | None:
+    """读声明文件，返回待应用的 files 列表；无有效改动返回 None。"""
     if not CHANGES_FILE.exists():
         return None
     try:
@@ -49,17 +90,23 @@ def _read_changes() -> dict | None:
     except Exception as e:
         print(f"[警告] 读 {CHANGES_FILE} 失败: {e}")
         return None
-    if not data.get("operations"):
+    try:
+        files = _normalize_changes(data)
+    except ValueError as e:
+        print(f"[错误] {e}")
+        return []  # 空列表 = 格式非法，与「无改动」区分开
+    if not files:
         return None
-    return data
+    if not any(f.get("operations") for f in files):
+        return None
+    return files
 
 
 def _reset_changes_template() -> None:
-    """应用成功后重置为模板。"""
+    """应用成功后重置为模板（新版多文件 schema）。"""
     template = {
-        "target": "06_report.py",
         "mode": "incremental",
-        "operations": [],
+        "files": [],
     }
     CHANGES_FILE.write_text(
         json.dumps(template, ensure_ascii=False, indent=2),
@@ -68,32 +115,49 @@ def _reset_changes_template() -> None:
     print(f"  [重置] {CHANGES_FILE.name} -> 空模板")
 
 
-def _apply_incremental(current_dir: Path, new_dir: Path, changes: dict) -> None:
-    """增量模式：复制 + patch_apply。"""
-    target_name = changes.get("target", "")
-    if not target_name:
-        raise ValueError("changes.json 缺 target 字段")
-    if "/" in target_name or "\\" in target_name:
+def _apply_incremental(current_dir: Path, new_dir: Path, files: list[dict]) -> None:
+    """增量模式：对 files 里每个目标文件各调一次 patch_apply。
+
+    整批共用同一个新版本目录；任一文件失败由调用方统一回滚。
+    """
+    import patch_apply
+
+    for entry in files:
+        if not isinstance(entry, dict):
+            raise ValueError("files 数组的每一项都应是对象")
+
+        target_name = (entry.get("target") or "").strip()
+        if not target_name:
+            raise ValueError("files 中有条目缺 target 字段")
+
+        operations = entry.get("operations") or []
+        if not operations:
+            print(f"  [跳过] {target_name}（operations 为空）")
+            continue
+
         # 支持 common/config.py 这种子路径
-        target_path = new_dir / "code" / target_name
-    else:
-        target_path = new_dir / "code" / target_name
+        target_path = new_dir / "code" / target_name.replace("\\", "/")
+        if not target_path.exists():
+            raise ValueError(f"目标文件不存在: {target_path.relative_to(new_dir)}")
 
-    if not target_path.exists():
-        raise ValueError(f"目标文件不存在: {target_path.relative_to(new_dir)}")
-
-    # 写临时 changes 文件，供 patch_apply 读
-    tmp_changes = new_dir / ".changes_tmp.json"
-    tmp_changes.write_text(json.dumps(changes, ensure_ascii=False, indent=2), encoding="utf-8")
-
-    try:
-        import patch_apply
-        print(f"  [合并] {target_name}")
-        patch_apply.apply_changes_file(target_path, tmp_changes)
-        print(f"  [完成] {target_name}")
-    finally:
-        if tmp_changes.exists():
-            tmp_changes.unlink()
+        # patch_apply 是文件级 API，按 target 校验 basename，
+        # 这里逐文件写临时声明再调用。
+        single = {
+            "target": target_name,
+            "mode": "incremental",
+            "operations": operations,
+        }
+        tmp_changes = new_dir / ".changes_tmp.json"
+        tmp_changes.write_text(
+            json.dumps(single, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        try:
+            print(f"  [合并] {target_name}（{len(operations)} 个操作）")
+            patch_apply.apply_changes_file(target_path, tmp_changes)
+            print(f"  [完成] {target_name}")
+        finally:
+            if tmp_changes.exists():
+                tmp_changes.unlink()
 
 
 def _apply_full_file(current_dir: Path, new_dir: Path) -> None:
@@ -166,6 +230,15 @@ def main() -> int:
         return 1
 
     changes = _read_changes()
+
+    # [] = 声明格式非法（与 None「无改动」区分开），必须明确报错而非静默当作无改动
+    if changes is not None and not changes:
+        print("[错误] 声明文件格式非法，未做任何改动")
+        print(f"  - 文件：{CHANGES_FILE}")
+        print('  - 新版：{"mode": "incremental", "files": [{"target": "x.py", "operations": [...]}]}')
+        print('  - 旧版（仍兼容）：{"target": "x.py", "operations": [...]}')
+        return 1
+
     has_full_file = (STAGING_DIR / "code").exists() and any((STAGING_DIR / "code").rglob("*.py"))
 
     if changes and has_full_file:
@@ -178,6 +251,7 @@ def main() -> int:
     if not changes and not has_full_file:
         print("[错误] 没有可应用的改动")
         print(f"  - 把操作声明保存到 {CHANGES_FILE}（增量模式）")
+        print("  - 一次声明可跨多个文件：files 数组内每项一个 target")
         print("  - 支持：replace_function / insert_function_after /")
         print("    insert_function_before / delete_function / update_constant /")
         print("    add_import / replace_module_info")
@@ -192,9 +266,11 @@ def main() -> int:
         return 1
 
     if changes:
+        total_ops = sum(len(f.get("operations") or []) for f in changes)
         print(f"[应用·增量] {current} -> {new_version}")
-        print(f"[应用·增量] target: {changes.get('target', '?')}")
-        print(f"[应用·增量] operations: {len(changes.get('operations', []))} 个")
+        print(f"[应用·增量] 文件 {len(changes)} 个 ｜ operations 合计 {total_ops} 个")
+        for f in changes:
+            print(f"    - {f.get('target', '?')}（{len(f.get('operations') or [])} 个操作）")
     else:
         print(f"[应用·完整文件] {current} -> {new_version}")
 

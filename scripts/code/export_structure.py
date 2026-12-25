@@ -220,15 +220,25 @@ def _render_key_functions(version: str, scripts_data: Dict[str, Dict]) -> str:
 
 
 def _render_template() -> str:
+    """生成 04_改动模板.json（新版多文件 schema）。
+
+    files 数组内每个条目对应一个目标文件，一次声明可跨多个文件，
+    整批只吃一个版本号。旧的单文件 {target, operations} 格式仍被
+    apply_staging 兼容消费，但模板只出新格式。
+    """
     template = {
-        "target": "06_report.py",
         "mode": "incremental",
-        "operations": [
+        "files": [
             {
-                "op": "replace_function",
-                "name": "weather_commentary",
-                "expected_signature": "def weather_commentary(r):",
-                "code": "def weather_commentary(r):\n    \"\"\"天气解读\"\"\"\n    # ... AI 填完整新函数 ...\n    pass\n",
+                "target": "06_report.py",
+                "operations": [
+                    {
+                        "op": "replace_function",
+                        "name": "weather_commentary",
+                        "expected_signature": "def weather_commentary(r):",
+                        "code": "def weather_commentary(r):\n    \"\"\"天气解读\"\"\"\n    # ... AI 填完整新函数 ...\n    pass\n",
+                    },
+                ],
             },
         ],
     }
