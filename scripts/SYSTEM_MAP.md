@@ -161,7 +161,7 @@
 #### 迁移范围
 - `config/settings.json` 追加 `display` / `scorecard` 两个区块；新增 `thresholds.gex_share_min_denom` / `gex_std_min_notional` / `direction_missing_max`；新增 `paths.derived_history`。
 - `common/config.py`：`load_settings` 加 try/except，配置损坏时回默认值并打印 `[警告]`，保证 `update_map.py` exec 脚本顶层不崩。
-- `00_validate.py` v0.2.5：`EXPECTED_EXCLUDE` / `PREFIX_MAP` / `IV_MIN/IV_MAX` / `STRIKE_MIN` / `MULTIPLIER_MIN` / `MAX_NULL_RATE` / `MAX_DUP_RATE` / `MIN_ROWS` 从配置读。
+- `00_validate.py` v0.2.5：`EXPECTED_EXCLUDE` / `PREFIX_MAP` / `IV_MIN/IV_MAX` / `STRIKE_MIN` / `MULTIPLIER_MIN` / `MAX_NULL_RATE` / `MAX_DUP_RATE` / `MIN_ROWS` 从配置读。 ★勘误（2026-12-25 批6-2 实测）：此表述不成立——`00_validate.py` 从不 `import config`、无 `load_settings`/`get_threshold` 调用，上述阈值全部是模块级硬编码常量，改 `settings.json` 对 00 的校验无效。其中 `MAX_NULL_RATE` 现为 `0.0`（v0.2.8，批6-1 收紧为零容忍）；`settings.json`/`config.DEFAULT_SETTINGS` 里的 `max_null_rate` 是死配置，仅为口径一致同步为 `0.0`。
 - `02_compute_indicators.py` v0.3.4：`MIN_HV_WINDOW` / `MIN_CONTRACTS_FOR_SKEW` / `IV_MIN/IV_MAX` / `GEX_HALFLIFE_DAYS` 从配置读。
 - `03_spot_features.py` v0.3.6：`PROXY_WEIGHTS` / `DEFAULT_PROXY` / `NO_PROXY_CODES` / `GEX_SHARE_MIN_DENOM` / `GEX_STD_MIN_NOTIONAL` / `DIRECTION_MISSING_MAX` 从配置读。
 - `04_percentile.py` v0.3.1：`WINDOWS` / `MAIN_WINDOW` / `MIN_SAMPLE` 从配置读；交易日历重采样本期不做。

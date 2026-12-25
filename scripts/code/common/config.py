@@ -21,7 +21,10 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
         "iv_max": 3.0,
         "strike_min": 1e-06,
         "multiplier_min": 1e-06,
-        "max_null_rate": 0.30,
+        # ★死配置（2026-12-25 批6-2 核实）：全项目无任何消费者。生效的空值闸是
+        # 00_validate.py 的模块常量 MAX_NULL_RATE=0.0；此处仅为口径一致而同步，
+        # 改它不影响校验行为。tests/test_config_single_source.py 已锁三处必须相同。
+        "max_null_rate": 0.0,
         "max_dup_rate": 0.05,
         "min_rows": 10,
         "min_hv_window": 20,

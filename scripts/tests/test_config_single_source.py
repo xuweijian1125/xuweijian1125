@@ -139,3 +139,34 @@ def test_proxy_weights_no_hardcoded_dict(script_loader):
         # 硬编码特征：形如 "510050": { 的权重字典字面量
         assert not re.search(r'["\']5\d{5}["\']\s*:\s*\{', text), (
             f"{pathlib.Path(mod.__file__).name} 仍含硬编码代理权重字典，应改读 settings.json")
+
+
+# ---------------------------------------------------------------------------
+# 批6-2（2026-12-25）：max_null_rate 死配置三处同步锁
+# 背景：max_null_rate 在 settings.json / config.DEFAULT_SETTINGS / 00_validate.MAX_NULL_RATE
+# 三处出现，但 settings.json 那份是死配置（00_validate 从不 import config，真正生效的
+# 闸是模块常量 MAX_NULL_RATE）。三处值必须一致，否则将来把 00 接线到配置时，
+# 空值闸会被静默放宽（例如从 0.0 退回 0.30），原始数据带缺损混入却无人察觉。
+# ---------------------------------------------------------------------------
+
+def test_max_null_rate_three_way_sync(script_loader):
+    """settings.json 直读 == config.DEFAULT_SETTINGS == 00_validate.MAX_NULL_RATE，且为 0.0。"""
+    import json
+    import pathlib
+    from common import config as cc
+    mod = script_loader("00_validate.py")
+    # 1) settings.json 直读（不经任何加载函数，唯一事实基准）
+    cfg_path = pathlib.Path(cc.__file__).resolve().parents[2] / "config" / "settings.json"
+    raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+    sj = raw["thresholds"]["max_null_rate"]
+    # 2) config.DEFAULT_SETTINGS 兜底值
+    ds = cc.DEFAULT_SETTINGS["thresholds"]["max_null_rate"]
+    # 3) 00_validate 模块常量（真正生效的空值闸）
+    text = pathlib.Path(mod.__file__).read_text(encoding="utf-8")
+    m = re.search(r"^MAX_NULL_RATE\s*=\s*([0-9.eE+-]+)", text, re.M)
+    assert m, "00_validate 找不到 MAX_NULL_RATE 常量"
+    mv = float(m.group(1))
+    assert sj == ds == mv, (
+        f"max_null_rate 三处不一致：settings.json={sj} / DEFAULT_SETTINGS={ds} / "
+        f"00_validate.MAX_NULL_RATE={mv}；只改一边会在接线时静默放宽空值闸")
+    assert mv == 0.0, f"原始数据空值闸必须为 0%（100% 完整、缺损即阻断），实际 {mv}"

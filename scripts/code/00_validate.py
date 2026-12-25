@@ -60,7 +60,7 @@ import pandas as pd
 # 常量与默认配置
 # ---------------------------------------------------------------------------
 
-SCRIPT_VERSION = "0.2.7"
+SCRIPT_VERSION = "0.2.8"
 
 # 主动剔除（流动性不足，缺现货价不算异常）
 EXPECTED_EXCLUDE = {"588080", "159919", "159922", "159901"}
@@ -116,7 +116,7 @@ IV_MIN, IV_MAX = 0.0, 3.0
 STRIKE_MIN = 1e-6
 OI_MIN, VOLUME_MIN = 0, 0
 MULTIPLIER_MIN = 1e-6
-MAX_NULL_RATE = 0.30
+MAX_NULL_RATE = 0.0
 MAX_DUP_RATE = 0.05
 MIN_ROWS = 10
 
@@ -139,25 +139,19 @@ MODULE_INFO = {
     "key_functions": [
         "_adapt_option_df", "_validate_contracts", "_validate_schema",
         "_validate_future_leakage", "_read_spot_map", "_infer_underlying",
+        "_null_rate",
     ],
     "known_pitfalls": [
+        "v0.2.8: _null_rate 必须显式判字符串占位符，不能只用 isna()。期权链列是 str 类型，交易所未算完时填 '--'/纯空白，isna() 数不到（2026-11-06 实测 714 行占位符报 0.0000 空值率被放行）。占位符集合内联在 _null_rate 内，与 common/raw_integrity.py 同向；改判空口径两处一起改",
+        "v0.2.8: MAX_NULL_RATE = 0.0（原 0.30）。原始数据是唯一不可补回的资源，任一必填列出现任何缺失即阻断并提示当日重新下载。回溯已双路径实测：34 个交易日 × 11 必填列全部 0.000000%（重跑适配层 + 读 validated 产物），收到 0% 不会卡死任何历史日期",
+        "v0.2.8: IV 超范围（如到期日当天 dte->0 反解发散到 300%+）不得改成 error 阻断——那是完整数据不是缺失，历史日期无法重下，阻断会让每月到期日永久卡死。占位符已由 _null_rate 在校验层拦住，无需再动 _validate_contracts",
         "option_type映射必须用str(x).strip().upper()，x.upper()会因float崩溃",
-        "v0.2.7: 读文件与备注行剔除统一走 common/io_utils.load_table()，"
-        "本文件不再自带一份解析逻辑；改解析规则只改 io_utils 一处，"
-        "否则 raw_integrity 与 00_validate 会再次口径漂移",
+        "v0.2.7: 读文件与备注行剔除统一走 common/io_utils.load_table()，本文件不再自带一份解析逻辑；改解析规则只改 io_utils 一处，否则 raw_integrity 与 00_validate 会再次口径漂移",
         "_validate_contracts必须有return df，否则去重不生效",
         "重复合约去重不阻断，快照时间晚于当前只warning",
         "缺现货价标的：EXPECTED_EXCLUDE主动剔除走info，其余走warning",
         "PREFIX_MAP需含短前缀'科创50'/'科创板50'兜底",
-        "v0.2.6: _validate_value_plausibility 校验项清单（覆盖到字段在但数值荒谬）："
-        "① IV 取值种类≤2 种 或 IV 最大值<1%（疑似未计算/字段错位）；"
-        "② 某标的全部合约行权价相同（疑似列错位）；"
-        "③ 持仓量整列同值且≥20行（疑似填充/占位）；"
-        "④ 到期月数量>12 或 <2（常规3~6）；"
-        "⑤ 快照时间>3种取值（疑似混入不同时点）。"
-        "**只报 warning 不修数值、不阻断**——修数值等于伪造事实。"
-        "未覆盖：现价与期权隐含价背离、跨日行数突变、行权价间距异常，"
-        "如需可后续追加",
+        "v0.2.6: _validate_value_plausibility 校验项清单（覆盖到字段在但数值荒谬）：① IV 取值种类≤2 种 或 IV 最大值<1%（疑似未计算/字段错位）；② 某标的全部合约行权价相同（疑似列错位）；③ 持仓量整列同值且≥20行（疑似填充/占位）；④ 到期月数量>12 或 <2（常规3~6）；⑤ 快照时间>3种取值（疑似混入不同时点）。只报 warning 不修数值、不阻断——修数值等于伪造事实。未覆盖：现价与期权隐含价背离、跨日行数突变、行权价间距异常，如需可后续追加",
         "v0.2.3: _adapt_option_df 无条件保证 underlying_code/spot_price 两列存在，推断失败打印实际列名",
         "v0.2.3: run_validation 按 data_date 过滤 all_files，排除所有现货池文件（不只第一个）",
         "v0.2.2: _read_spot_map 扩充现货池列名候选，失败时打印实际列名",
@@ -271,7 +265,27 @@ def _safe_float_single(v) -> float:
         return float("nan")
 
 def _null_rate(series: pd.Series) -> float:
-    return float(series.isna().mean())
+    """空值率 = NaN 占比 + 字符串占位符占比（v0.2.8 起）。
+
+    为什么不能只用 isna()：期权链各列经 common/io_utils 读入后是 **str 类型**，
+    交易所尚未算完时填的是 '--' / 纯空白 这类**字符串占位符**，不是 NaN。
+    旧实现 float(series.isna().mean()) 对它们完全瞎——2026-11-06 那天
+    IV 列有 714 行 '--' 占位符，却报「最大空值率 0.0000」被放行。
+    common/io_utils.py 的 known_pitfalls 早就写明「空串不是 NaN，须显式判空」，
+    但一直未落实到本函数。
+
+    占位符集合与 common/raw_integrity.py 的 IV 判空口径同向（那边是任一 '--'
+    即判未算完）：raw_integrity 只查 IV/Gamma 两列且在开跑前，本函数覆盖全部
+    11 个必填列且在 schema 校验层，两道闸口径一致不漂移。集合内联于此，本函数
+    是唯一消费者，无需另立模块常量。
+    """
+    placeholders = frozenset({"", "--", "-", "nan", "none", "null", "n/a", "na"})
+    if len(series) == 0:
+        return 0.0
+    isna = series.isna()
+    text = series.astype(str).str.strip().str.lower()
+    hit = isna | text.isin(placeholders)
+    return float(hit.mean())
 
 def _io_utils():
     """延迟导入统一解析入口 common/io_utils.py（v0.2.7 起，读文件口径唯一）。"""
@@ -437,9 +451,17 @@ def _validate_schema(df: pd.DataFrame, result: ValidationResult):
         result.add_warning(f"存在未映射列: {sorted(extra)[:20]}")
     for col in REQUIRED_COLUMNS & set(df.columns):
         nr = _null_rate(df[col])
-        result.column_null_rates[col] = round(nr, 4)
+        # 精度 4->6 位：阈值收到 0 后，4 位小数会把极小缺失显示成 0.0000，
+        # 报错信息里看不出到底缺了几行。
+        result.column_null_rates[col] = round(nr, 6)
         if nr > MAX_NULL_RATE:
-            result.add_error(f"列 {col} 空值率过高: {nr:.2%}")
+            n_bad = int(round(nr * len(df)))
+            result.add_error(
+                f"列 {col} 存在缺失/占位符: {n_bad} 行（{nr:.4%}），"
+                f"超过阈值 {MAX_NULL_RATE:.0%}。原始数据必须 100% 完整，"
+                f"过时就无法补回——多半是交易所尚未算完就导出，"
+                f"请当日重新下载该日原始数据后重跑"
+            )
 
 def _validate_contracts(df: pd.DataFrame, data_date: date, result: ValidationResult):
     df = df.copy()
