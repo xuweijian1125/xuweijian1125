@@ -428,7 +428,7 @@
 <!-- AUTO_START：以下由 update_map.py 自动生成，勿手动修改 -->
 
 
-_自动生成时间：2026-12-25 22:38:47_
+_自动生成时间：2026-12-29 18:33:56_
 
 ### 模块清单
 
@@ -444,7 +444,7 @@ _自动生成时间：2026-12-25 22:38:47_
 | 05b_structure_validation.py | 0.1.13 | data/features/features_history.parquet, data/indicators/indicators_{date}.parquet（可选） | data/validation/structure_{date}.parquet, data/validation/structure_events_history.parquet, data/validation/structure_report_{date}.xlsx, data/validation/structure_summary_{date}.md |
 | 06_report.py | 0.6.21 | data/features/features_pct_{date}.parquet, data/features/features_today_{date}.parquet | 日报/期权观测系统/归档/daily_report_{date}.md（完整版归档，按日留存）, 日报/期权观测系统/最新/最新日报.md（完整版，每次覆盖，有日期守卫） |
 | 06b_b2b_report.py | 0.4.14 | data/features/features_pct_{date}.parquet, data/features/features_today_{date}.parquet, data/validation/structure_{date}.parquet（经 06_report._load_structure_map） | 日报/期权观测系统/归档/b2b_report_{date}.md（B2B 版归档，按日留存）, 日报/期权观测系统/最新/最新B2B日报.md（B2B 版，每次覆盖，有日期守卫）；条件产物（依赖本机 Word/Pillow，缺库只提醒不阻断）：日报/期权观测系统/归档/b2b_report_{date}.pdf（需本机 Word，缺则跳过）, 日报/期权观测系统/归档/b2b_report_{date}.png（微信长图，需 Pillow）, 日报/期权观测系统/归档/盘友圈文章_{date}.md, 日报/期权观测系统/归档/异动榜卡片_{date}.png（需 Pillow）, 日报/期权观测系统/最新/最新B2B日报.pdf（Word 在场时复制）, 日报/期权观测系统/最新/最新B2B日报.png（Pillow 在场时复制）, 日报/期权观测系统/最新/最新盘友圈文章稿.md, 日报/期权观测系统/最新/最新异动榜卡片.png（Pillow 在场时复制） |
-| 06c_betting_card.py | 0.1.3 | data/features/features_history.parquet（03 产出，标的级日度）, data/index_weights/宽基行业重叠_实测.json（实测成分股重叠覆盖率）, data/index_weights/industry/_fetch_meta.json（行业指数权威中文名） | 日报/期权观测系统/最新/期权押注解读卡_{date}.html（阅读件，每次覆盖）, 日报/期权观测系统/归档/期权押注解读卡_{date}.html（按日留存）, data/card_status.json（运行状态账本：ok/skipped/failed + 字节数 + 落盘目标 + 时间戳） |
+| 06c_betting_card.py | 0.1.4 | data/features/features_history.parquet（03 产出，标的级日度）, data/index_weights/宽基行业重叠_实测.json（实测成分股重叠覆盖率）, data/index_weights/industry/_fetch_meta.json（行业指数权威中文名） | 日报/期权观测系统/最新/期权押注解读卡_{date}.html（阅读件，每次覆盖）, 日报/期权观测系统/归档/期权押注解读卡_{date}.html（按日留存）, data/card_status.json（运行状态账本：ok/skipped/failed + 字节数 + 落盘目标 + 时间戳） |
 | 06r_interpret_report.py | 0.6.2 | data/features/features_pct_{date}.parquet, data/validation/structure_{date}.parquet（经 06._load_structure_map）, data/features/long_history_pct_current.parquet（04b 产出，缺失则观测节降级跳过）, data/features/pcr_long_history_current.parquet（04c 产出，缺失则观测节降级跳过）, data/features/pcr_long_history_state.json（04c 记账，跨源偏差/截断等披露字段来源） | 日报/期权观测系统/归档/interpret_{date}.md（内部归档，按日留存）, 日报/期权观测系统/最新/最新解读报告.md（每次覆盖） |
 | 07_scorecard.py | 0.1.16 | data/features/features_history.parquet | data/scorecard/scorecard_{date}.xlsx, data/scorecard/scorecard_summary_{date}.md |
 
@@ -502,6 +502,7 @@ _自动生成时间：2026-12-25 22:38:47_
 - [ ] 当日有值而对照日缺＝「无对照」白字水平读数，不判涨跌也不上色（不伪造方向）
 - [ ] 全链 fail-soft：任何异常都 return 0 不中断日链，但失败落 data/card_status.json（status=failed）供体检报警；设计内跳过记 skipped、代码异常记 failed，两者语义分开
 - [ ] 脚注披露分组口径、数据来源与缺口、各组规模、宽基互相关说明、「无对照」与「—」的区别、不适用声明
+- [ ] v0.1.4 折叠区估值展示：已实现波动率（年化）源列直显、认沽/认购溢价（虚值−平值，pp）、IV/RV 三档估值标签（RATIO_DEAD=0.02 含边界）、平值IV与比值日变化箭头（折叠区白字纪律不变）
 
 **06r_interpret_report.py**
 - [ ] 判定逻辑全部复用规则层，本脚本零复制判定代码
@@ -522,7 +523,7 @@ _自动生成时间：2026-12-25 22:38:47_
 - **05b_structure_validation.py**：compute_structure_labels, define_events, compute_lead_time, stratified_event_study, conditional_hit_rate, baseline_compare, _share_signal_shared
 - **06_report.py**：build_a_section, build_b_section, run, _get_direction_tag, interpret_row, _persist_text, _wall_gloss, _capital_divergence_note, _collect_signals_for, _signal_line, _proxy_mech_for, _fmt_direction, _fmt_wall_dist, _fmt_own_label, _minor_proxy_notes, _fmt_shape_line, _rebalance_note, _data_dictionary, _dict_lookup, weather_commentary(已废弃,不再调用)
 - **06b_b2b_report.py**：run, build_b2b_report, _load_today, _build_a_section, _build_b_section, _build_quality_section, _fmt_iv, _fmt_skew, _fmt_pcr, _fmt_gex, _fmt_ratio, _wall_state_cn, _margin_cell, _sample_cell, _write_latest_with_guard, _read_latest_report_date, _shape_line
-- **06c_betting_card.py**：run, _write_card_status, _resolve_overlap_json, load_pair, load_overlap, load_index_names, idx_label, _as_float, tri_state, price_state, build_groups, cell_bet, cell_px, render, _other_info, _cls, _footnote
+- **06c_betting_card.py**：run, _write_card_status, _resolve_overlap_json, load_pair, load_overlap, load_index_names, idx_label, _as_float, tri_state, price_state, build_groups, cell_bet, cell_px, render, _other_info, _cls, _footnote, ratio_val_label
 - **06r_interpret_report.py**：run, build_verdict_block, build_stock_section, build_appendix, _verdict_a, build_long_history_section, build_long_history_pcr_section
 - **07_scorecard.py**：prepare, score_direction, score_wall, score_gex, score_momentum, score_share, score_margin, score_box_amp, score_box_life, summarize
 
@@ -737,6 +738,7 @@ _自动生成时间：2026-12-25 22:38:47_
 - 状态账本只在非隔离模式写：--output-dir 验证跑必须跳过 _write_card_status，否则生产状态被验证态覆盖，体检读到假结果
 - _write_card_status 自身异常只 print 警告、绝不抛：记账不该有能力弄坏产物
 - 产物非空下限 MIN_HTML_BYTES=1024：写盘成功不等于有内容，空壳 HTML 会骗过只看退出码或文件存在性的检查；不达标只记 failed，绝不生成占位内容凑数
+- v0.1.4(估值展示): 溢价源列是小数须×100 再显示 pp，否则 +0.03pp 假读数；tri_state 返回文本固定 {:.4f}，IV 展示只取状态位自配 {:.2%} 格式；估值标签纯文本禁上 put-*/call-* 涨跌色（颜色只编码比昨日贵/便宜）
 
 **06r_interpret_report.py**
 - 本报告含判断性结论（看多/风险计数、机制判定），**禁止对外发布**

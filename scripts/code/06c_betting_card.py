@@ -55,7 +55,7 @@ from typing import List, Optional, Tuple
 
 import pandas as pd
 
-SCRIPT_VERSION = "0.1.3"
+SCRIPT_VERSION = "0.1.5"
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -125,7 +125,8 @@ MODULE_INFO = {
         "run", "_write_card_status", "_resolve_overlap_json", "load_pair",
         "load_overlap", "load_index_names", "idx_label", "_as_float",
         "tri_state", "price_state", "build_groups", "cell_bet", "cell_px",
-        "render", "_other_info", "_cls", "_footnote",
+        "render", "_other_info", "_cls", "_footnote", "ratio_val_label",
+        "cell_valuation",
     ],
     "preserved_features": [
         "只呈现风险定价痕迹，不含方向判断/买卖建议/价格预测",
@@ -139,6 +140,12 @@ MODULE_INFO = {
         "代码异常记 failed，两者语义分开",
         "脚注披露分组口径、数据来源与缺口、各组规模、宽基互相关说明、"
         "「无对照」与「—」的区别、不适用声明",
+        "v0.1.4 折叠区估值展示：已实现波动率（年化）源列直显、认沽/认购溢价"
+        "（虚值−平值，pp）、IV/RV 三档估值标签（RATIO_DEAD=0.02 含边界）、"
+        "平值IV与比值日变化箭头（折叠区白字纪律不变）",
+        "v0.1.5 主表「保费贵贱」列：IV/RV 比值＋日变化箭头＋三档估值标签，"
+        "仅有自身期权的组主评估、一律白字；折叠区去除重复比值项，"
+        "hv/溢价/平值IV 读数仍留折叠区",
     ],
     "known_pitfalls": [
         "严禁加入方向/看多/看空/崩溃价/安全垫/买卖/抄底等含投资建议语义的词",
@@ -165,6 +172,13 @@ MODULE_INFO = {
         "_write_card_status 自身异常只 print 警告、绝不抛：记账不该有能力弄坏产物",
         "产物非空下限 MIN_HTML_BYTES=1024：写盘成功不等于有内容，空壳 HTML 会骗过"
         "只看退出码或文件存在性的检查；不达标只记 failed，绝不生成占位内容凑数",
+        "v0.1.4(估值展示): 溢价源列是小数须×100 再显示 pp，否则 +0.03pp 假读数；"
+        "tri_state 返回文本固定 {:.4f}，IV 展示只取状态位自配 {:.2%} 格式；"
+        "估值标签纯文本禁上 put-*/call-* 涨跌色（颜色只编码比昨日贵/便宜）",
+        "v0.1.5(主表列): 主表加列必须同步 thead 与行内两分支（有/无自身期权"
+        "各出一个 td），漏一个即整表列错位；cell_valuation 是 tri_state 的又一"
+        "消费者，新增状态须同步它（ARROW 下标取值，漏即 KeyError 而 fail-soft "
+        "静默丢卡）",
     ],
 }
 
@@ -526,6 +540,7 @@ def render(cur, prev, date, prev_date, ov_payload, idx_names, n_days):
                  '<th>上涨押注<br><span class="sub">近月虚值认购隐含波动率</span></th>'
                  '<th>现货现价</th>'
                  '<th>份额变化</th>'
+                 '<th>保费贵贱<br><span class="sub">隐含与已实现波动率之比</span></th>'
                  '<th>其它信息（按价值后排）</th>'
                  '</tr></thead><tbody>')
 
@@ -592,6 +607,13 @@ def render(cur, prev, date, prev_date, ov_payload, idx_names, n_days):
                 L.append(cell_px(f"{float(sh_cur):.2f}亿", sh_st,
                                  lambda v, d=delta: f'{v} <span class="sub">{d}</span>'))
 
+            # 保费贵贱列（v0.1.5）：仅有自身期权的组主评估；两分支各出
+            # 一个 td，漏一个即整表列错位。
+            if has_opt:
+                L.append(cell_valuation(gv("iv_hv_ratio"), pv("iv_hv_ratio")))
+            else:
+                L.append('<td class="num na">—</td>')
+
             L.append("<td>" + _other_info(r, p, has_opt) + "</td>")
             L.append("</tr>")
 
@@ -601,6 +623,45 @@ def render(cur, prev, date, prev_date, ov_payload, idx_names, n_days):
     L.append("</body></html>")
     return "\n".join(L)
 
+
+# ---- 保费估值展示（v0.1.4 新增；口径见脚注「估值标签口径」）----
+# ★落位说明：发布工具无新增常量 op（update_constant 只改既有常量），
+#   故 RATIO_DEAD 随新函数经 insert_function_before 落位于此，非参数区。
+RATIO_DEAD = 0.02     # IV/RV 比「接近合理」死区：[1-0.02, 1+0.02] 含边界
+
+
+def ratio_val_label(v):
+    """IV/RV 比 → 估值标签（纯文本，无颜色类）。
+
+    三档：<1-RATIO_DEAD 偏便宜；>1+RATIO_DEAD 略贵；含边界之间 接近合理。
+    缺值→「—」，绝不反推、不占位。标签是估值描述，不构成买卖建议
+    （脚注披露）；颜色在本卡只编码「比昨日贵/便宜」，故标签一律不上色。
+    """
+    f = _as_float(v)
+    if f is None:
+        return "—"
+    if f < 1 - RATIO_DEAD:
+        return "偏便宜"
+    if f > 1 + RATIO_DEAD:
+        return "略贵"
+    return "接近合理"
+
+def cell_valuation(cur_v, prev_v):
+    """主表「保费贵贱」列单元格（v0.1.5）：比值读数＋日变化箭头＋三档标签。
+
+    ★一律白字（num flat）：颜色在本卡只编码「比昨日贵/便宜」，估值标签是
+    估值描述，不得上 put-*/call-*/px-* 涨跌色。solo（当日有值、对照日缺）
+    标「无对照」且无箭头；na 显示「—」绝不反推。只取 tri_state 状态位
+    （其文本固定 {:.4f}，此处保持 {:.2f} 格式）。
+    """
+    _, st = tri_state(cur_v, prev_v)
+    if st == "na":
+        return '<td class="num na">—</td>'
+    f = _as_float(cur_v)
+    mark = '<span class="sub"> 无对照</span>' if st == "solo" else ""
+    return (f'<td class="num flat">{f:.2f}'
+            f'<span class="ar">{ARROW[st]}</span>'
+            f'<span class="sub">（{ratio_val_label(cur_v)}）</span>{mark}</td>')
 
 def _other_info(r, p, has_opt):
     """其它信息按价值依次后排（折叠，不铺开）。指标名一律中文。
@@ -655,8 +716,30 @@ def _other_info(r, p, has_opt):
                          f'距下沿 {n(r.get("dist_put_pct"), "{:+.2f}%")}／'
                          f'距上沿 {n(r.get("dist_call_pct"), "{:+.2f}%")}）</span>')
 
-        parts.append(f'<span>近月平值隐含波动率 <b>{n(r.get("near_atm_iv"), "{:.2%}")}</b>'
-                     f'（隐含与已实现波动率之比 {n(r.get("iv_hv_ratio"), "{:.2f}")}）</span>')
+        # v0.1.4 保费估值展示：平值IV加日变化箭头（只取 tri_state
+        # 状态位，其文本固定 {:.4f}，此处保持 {:.2%} 格式）；折叠区维持
+        # 全白字纪律（_cls 不动），只加箭头不加涨跌色；solo 标「无对照」。
+        atm_t, atm_s = tri_state(r.get("near_atm_iv"),
+                                 p.get("near_atm_iv") if p is not None else None)
+        parts.append(f'<span>近月平值隐含波动率 <b class="{_cls(atm_s)}">'
+                     f'{n(r.get("near_atm_iv"), "{:.2%}")}{ARROW[atm_s]}</b>'
+                     f'{mk(atm_s)}</span>')
+
+        # v0.1.5：IV/RV 比＋估值标签＋日变化箭头已升主表「保费贵贱」列
+        # （cell_valuation），折叠区不再重复；hv/溢价/平值IV 仍留此处。
+
+        parts.append(f'<span>已实现波动率（年化） '
+                     f'<b>{n(r.get("hv"), "{:.2%}")}</b></span>')
+
+        # 溢价＝虚值IV−平值IV，源列是小数须×100 成百分点；任一端缺值→「—」
+        # 不反推；只给读数，不下「局部偏贵」结论（无数值阈值依据，不编造）。
+        atm_f = _as_float(r.get("near_atm_iv"))
+        for lbl, fld in (("认沽溢价（虚值认沽−平值）", "near_otm_put_iv"),
+                         ("认购溢价（虚值认购−平值）", "near_otm_call_iv")):
+            otm_f = _as_float(r.get(fld))
+            prem = ("—" if (atm_f is None or otm_f is None)
+                    else f"{(otm_f - atm_f) * 100:+.2f}pp")
+            parts.append(f'<span>{lbl} <b>{prem}</b></span>')
         parts.append(f'<span>期限结构斜率 <b>{n(r.get("term_slope_iv"), "{:+.4f}")}</b>'
                      f'（近月减远月）</span>')
         dp = r.get("divergence_pattern")
@@ -744,6 +827,21 @@ def _footnote(ov_payload, groups, idx_names, n_days):
     L.append(f"历史特征表实测样本 <b>{n_days}</b> 个交易日，"
              "<b>分位判据全线冷启动</b>（分位窗口阈值 60 日），"
              "故本卡只用<b>绝对水平与日变化</b>，不用历史分位。<br>")
+    L.append("<b>估值标签口径（v0.1.4 新增，v0.1.5 升主表列）</b><br>")
+    L.append(f"「隐含与已实现波动率之比」＝近月平值隐含波动率 ÷ 已实现波动率"
+             f"（年化）。估值标签三档：比值 &lt;{1 - RATIO_DEAD:.2f} 偏便宜、"
+             f"&gt;{1 + RATIO_DEAD:.2f} 略贵、其间（含边界）接近合理；"
+             f"缺值显示「—」。<b>标签是估值描述，不构成买卖建议</b>；"
+             "颜色仍只编码「比昨日贵／便宜」，标签不上涨跌色。<br>")
+    L.append("主表「保费贵贱」列展示该比值（两位小数）＋日变化箭头＋估值标签，"
+             "仅有自身期权的组主评估；一律白字不上涨跌色，"
+             "「无对照」语义同上。<br>")
+    L.append("「已实现波动率（年化）」直接取特征表源列（采集口径），"
+             "不做反推；「认沽溢价／认购溢价」＝近月虚值认沽（认购）IV − "
+             "近月平值IV，以百分点（pp）计，任一端缺值显示「—」，"
+             "只给读数、不下局部贵贱结论。<br>")
+    L.append("<br>")
+
     L.append("死区阈值（押注 "
              f"{DEAD_ZONE:.0%}、份额 {SHARE_DEAD:.1%}）、颜色语义、"
              f"归组门槛（{MIN_COV:.0%}）、价值排序<b>沿用原型原值，已确认为本卡既定口径</b>；"
