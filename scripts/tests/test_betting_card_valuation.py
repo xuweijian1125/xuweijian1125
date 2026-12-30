@@ -1,4 +1,4 @@
-"""06c 解读卡保费估值展示守护测试（v0.1.4 折叠区 → v0.1.5 主表列）。
+"""06c 解读卡保费估值展示守护测试（v0.1.4 折叠区 → v0.1.5 主表列 → v0.1.6 五指标列）。
 
 v0.1.4 新增展示（折叠区，仅有自身期权的组主行）：
 1. 已实现波动率（年化）——特征表 hv 源列直显，不做反推；
@@ -10,6 +10,13 @@ v0.1.4 新增展示（折叠区，仅有自身期权的组主行）：
 v0.1.5 主表加「保费贵贱」列（cell_valuation）：比值读数（{:.2f}）＋日变化
 箭头＋三档标签，仅有自身期权的组主评估；折叠区去除重复比值项。主表加列
 必须同步 thead 与行内两分支（有/无自身期权各出一个 td），漏一个即整表列错位。
+
+v0.1.6 五指标估值列（11 列）：「保费贵贱」改名「整体保费贵贱」并移至全表
+首列（口径不变＝平值IV÷RV）；新增下跌/上涨方向保费（dir_premium_ratio，
+虚值IV÷RV，复用 cell_valuation）与下跌/上涨方向溢价率（dir_prem_rate，
+(虚值−平值)÷RV，cell_prem_rate：占RV百分比一位小数、状态三档
+±PREM_LABEL_DEAD=0.02 含边界、日变化用绝对差死区 PREM_DEAD=0.01）。
+溢价率可正可负可过零：禁套相对变化、禁套 0.98/1.02 贵贱标签。
 
 合规红线：标签是估值描述不构成买卖建议（脚注披露）；颜色只编码
 「比昨日贵/便宜」，估值标签与溢价读数一律不得上 put-*/call-*/px-* 涨跌色。
@@ -149,19 +156,55 @@ def _mk_frame(code, has_opt, ratio):
 
 
 def test_render_adds_valuation_column_without_misalignment(mod):
-    """主表加列同步锁：thead 与行内两分支各出一个 td，每表 7 列、
-    每行恰 7 个 td；组主行有读数＋标签，无期权行「—」。"""
+    """主表加列同步锁（v0.1.6）：thead 与行内两分支各出 td，每表 11 列、
+    每行恰 11 个 td；组主行有读数＋标签，无期权行「—」。"""
     cur = pd.concat([_mk_frame("510050", 1, 1.07),
                      _mk_frame("512880", 0, None)])
     prev = cur.iloc[0:0]
     html = mod.render(cur, prev, "20261229", "20261228", {}, {}, 37)
-    assert html.count("<th>保费贵贱") == 2      # 两个分组各一个表头
-    assert html.count("<th>") == 14             # 每表 7 列
+    assert html.count("<th>整体保费贵贱") == 2   # 两个分组各一个表头
+    assert html.count("<th>") == 22             # 每表 11 列
     bodies = html.split("<tbody>")[1:]
     for b in bodies:
-        assert b.split("</tbody>")[0].count("<td") == 7, "行内 td 数与表头不齐"
+        assert b.split("</tbody>")[0].count("<td") == 11, "行内 td 数与表头不齐"
     assert "1.07" in bodies[0] and "略贵" in bodies[0]
     assert '<td class="num na">—</td>' in bodies[1]
+
+
+def test_render_column_order_valuation_first(mod):
+    """v0.1.6 列序锁：整体保费居全表第 1 列，四新列依次排开，标的第 6。"""
+    cur = pd.concat([_mk_frame("510050", 1, 1.07),
+                     _mk_frame("512880", 0, None)])
+    prev = cur.iloc[0:0]
+    html = mod.render(cur, prev, "20261229", "20261228", {}, {}, 37)
+    thead = html.split("<thead>")[1].split("</thead>")[0]
+    import re
+    names = re.findall(r"<th>([^<]+)", thead)
+    assert names == ["整体保费贵贱", "下跌方向保费", "上涨方向保费",
+                     "下跌方向溢价率", "上涨方向溢价率", "标的",
+                     "下跌恐慌押注", "上涨押注", "现货现价", "份额变化",
+                     "其它信息（按价值后排）"]
+
+
+def test_render_five_metric_values(mod):
+    """五指标端到端读数锁：DPR/UPR 两位小数＋三档标签，溢价率占RV百分比
+    一位小数＋状态标签；无对照（前日缺）不上箭头。"""
+    cur = pd.concat([_mk_frame("510050", 1, 1.07),
+                     _mk_frame("512880", 0, None)])
+    prev = cur.iloc[0:0]
+    html = mod.render(cur, prev, "20261229", "20261228", {}, {}, 37)
+    body = html.split("<tbody>")[1].split("</tbody>")[0]
+    # hv=0.1056、put=0.14、call=0.16、atm=0.113
+    assert "1.33" in body and "1.52" in body          # DPR/UPR
+    assert "+25.6% RV" in body and "+44.5% RV" in body  # DPrem/UPrem
+    assert "正溢价" in body
+    # 无箭头断言只限估值五列（行首五个 td）：现货列 chg=0.5 本该有↑，
+    # 整行断言会把现货列的合法箭头误判成估值列缺陷。
+    import re
+    first_row = body.split("</tr>")[0]
+    val_cells = "".join(re.findall(r"<td.*?</td>", first_row, re.S)[:5])
+    assert val_cells.count("无对照") == 5              # 五列前日均缺
+    assert "↑" not in val_cells and "↓" not in val_cells
 
 
 # ------------------------------------------------------- 折叠区估值段展示
@@ -269,7 +312,7 @@ def test_footnote_discloses_valuation_bands(mod):
     assert "已实现波动率（年化）" in html
     assert "不做反推" in html
     assert "百分点" in html
-    assert "主表「保费贵贱」列" in html            # v0.1.5 升主表披露
+    assert "主表「整体保费贵贱」列" in html        # v0.1.6 改名后披露
 
 
 def test_footnote_keeps_locked_legacy_paragraphs(mod):
@@ -295,3 +338,142 @@ def test_module_info_records_valuation(mod):
     assert "v0.1.4" in pits
     assert "×100" in pits            # 溢价单位坑记录在案
     assert "v0.1.5" in pits          # 主表加列同步坑记录在案
+    assert "v0.1.6" in pits          # 五指标估值列坑记录在案
+    for fn in ("dir_premium_ratio", "dir_prem_rate", "prem_state_label",
+               "prem_change_state", "cell_prem_rate"):
+        assert fn in mi["key_functions"]
+    assert "整体保费贵贱" in feats
+    assert "PREM_DEAD" in feats
+
+
+# ------------------------------------- 五指标估值列守护（v0.1.6）
+
+@pytest.mark.parametrize("iv,rv,expected", [
+    (0.14, 0.1056, 0.14 / 0.1056),
+    (0.16, 0.1056, 0.16 / 0.1056),
+    (None, 0.1056, None),
+    (0.14, None, None),
+    (0.14, 0, None),
+    (0.14, -0.1, None),
+    ("--", 0.1056, None),
+    (float("nan"), 0.1056, None),
+    (0.14, float("nan"), None),
+])
+def test_dir_premium_ratio_missing_and_zero_denominator(mod, iv, rv, expected):
+    """方向保费：任一端缺值或分母≤0→None，绝不除零、绝不反推。"""
+    got = mod.dir_premium_ratio(iv, rv)
+    if expected is None:
+        assert got is None
+    else:
+        assert got == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("otm,atm,rv,expected", [
+    (0.1433, 0.1130, 0.1056, (0.1433 - 0.1130) / 0.1056),
+    (0.10, 0.1130, 0.1056, (0.10 - 0.1130) / 0.1056),   # 负溢价可算
+    (None, 0.1130, 0.1056, None),
+    (0.1433, None, 0.1056, None),
+    (0.1433, 0.1130, None, None),
+    (0.1433, 0.1130, 0, None),
+    (0.1433, 0.1130, -0.1, None),
+])
+def test_dir_prem_rate_three_inputs(mod, otm, atm, rv, expected):
+    """方向溢价率：三端任一缺值或分母≤0→None；负值照常计算。"""
+    got = mod.dir_prem_rate(otm, atm, rv)
+    if expected is None:
+        assert got is None
+    else:
+        assert got == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("v,expected", [
+    (0.286, "正溢价"),
+    (0.02, "近零"),          # 上边界含界
+    (0.0, "近零"),
+    (-0.02, "近零"),         # 下边界含界
+    (-0.029, "负溢价"),
+    (None, "—"),
+    (float("nan"), "—"),
+    ("--", "—"),
+])
+def test_prem_state_label_bands_with_boundary(mod, v, expected):
+    assert mod.prem_state_label(v) == expected
+
+
+def test_prem_dead_constants_locked(mod, code_dir):
+    """新口径常量锁：改阈值必须走发布流程并同步脚注披露与本测试。"""
+    assert mod.PREM_LABEL_DEAD == 0.02
+    assert mod.PREM_DEAD == 0.01
+    src = (code_dir / SCRIPT).read_text(encoding="utf-8")
+    assert "PREM_LABEL_DEAD = 0.02" in src
+    assert "PREM_DEAD = 0.01" in src
+
+
+@pytest.mark.parametrize("cur,prev,expected", [
+    (0.30, 0.28, "up"),        # Δ=+0.02 > 0.01
+    (0.28, 0.30, "down"),
+    (0.30, 0.295, "flat"),     # |Δ|≤0.01
+    (0.05, -0.05, "up"),       # ★过零：绝对差仍判贵（相对变化会失效）
+    (-0.05, 0.05, "down"),
+    (0.30, 0, "up"),           # ★对照日为0：绝对差判据不依赖分母
+    (0.30, None, "solo"),
+    (None, 0.30, "na"),
+    (None, None, "na"),
+    ("--", 0.30, "na"),
+    (0.30, float("nan"), "solo"),
+])
+def test_prem_change_state_absolute_delta(mod, cur, prev, expected):
+    assert mod.prem_change_state(cur, prev) == expected
+
+
+def test_prem_change_state_vocabulary_subset_of_arrow(mod):
+    """状态词汇必须全部在 ARROW 内（漏即 KeyError 而 fail-soft 静默丢卡）。"""
+    for cur, prev in ((0.3, 0.28), (0.28, 0.3), (0.3, 0.295),
+                      (0.3, None), (None, 0.3)):
+        assert mod.prem_change_state(cur, prev) in mod.ARROW
+
+
+def test_cell_prem_rate_na_dash_only(mod):
+    assert mod.cell_prem_rate(None, 0.28) == '<td class="num na">—</td>'
+    assert mod.cell_prem_rate(float("nan"), 0.28) == '<td class="num na">—</td>'
+
+
+def test_cell_prem_rate_solo_white_no_arrow(mod):
+    out = mod.cell_prem_rate(0.286, None)
+    assert 'class="num flat"' in out
+    assert "+28.6% RV" in out and "正溢价" in out and "无对照" in out
+    assert "↑" not in out and "↓" not in out
+    for bad in DIRECTION_COLORS:
+        assert bad not in out
+
+
+def test_cell_prem_rate_absolute_delta_arrows(mod):
+    up = mod.cell_prem_rate(0.30, 0.28)
+    assert "↑" in up and "+30.0% RV" in up and "正溢价" in up
+    dn = mod.cell_prem_rate(-0.03, -0.01)
+    assert "↓" in dn and "-3.0% RV" in dn and "负溢价" in dn
+    fl = mod.cell_prem_rate(0.015, 0.01)
+    assert "↑" not in fl and "↓" not in fl and "近零" in fl
+    # 过零日照常判方向（绝对差口径的核心价值）
+    cross = mod.cell_prem_rate(0.05, -0.05)
+    assert "↑" in cross
+
+
+def test_cell_prem_rate_all_states_no_crash_no_direction_color(mod):
+    for prev in (0.28, 0.30, 0.295, None, 0, -0.05, float("nan"), "--"):
+        out = mod.cell_prem_rate(0.30, prev)
+        assert out.startswith('<td class="num ')
+        cls = out.split('class="num ')[1].split('"')[0]
+        assert cls in ("na", "flat"), f"溢价率列出现未知配色类 {cls}"
+        for bad in DIRECTION_COLORS:
+            assert bad not in out
+
+
+def test_footnote_discloses_five_metrics(mod):
+    html = mod._footnote({}, [], {}, 37)
+    for s in ("整体保费贵贱", "下跌方向保费", "上涨方向保费",
+              "下跌方向溢价率", "上涨方向溢价率",
+              "正溢价", "负溢价", "近零", "绝对差",
+              "口径不同不可互替", "已确认上线"):
+        assert s in html, f"脚注缺五指标披露：{s}"
+    assert "2%" in html and "0.01" in html      # 新口径阈值披露

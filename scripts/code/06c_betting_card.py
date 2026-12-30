@@ -55,7 +55,7 @@ from typing import List, Optional, Tuple
 
 import pandas as pd
 
-SCRIPT_VERSION = "0.1.5"
+SCRIPT_VERSION = "0.1.6"
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -126,7 +126,8 @@ MODULE_INFO = {
         "load_overlap", "load_index_names", "idx_label", "_as_float",
         "tri_state", "price_state", "build_groups", "cell_bet", "cell_px",
         "render", "_other_info", "_cls", "_footnote", "ratio_val_label",
-        "cell_valuation",
+        "cell_valuation", "dir_premium_ratio", "dir_prem_rate",
+        "prem_state_label", "prem_change_state", "cell_prem_rate",
     ],
     "preserved_features": [
         "只呈现风险定价痕迹，不含方向判断/买卖建议/价格预测",
@@ -146,6 +147,12 @@ MODULE_INFO = {
         "v0.1.5 主表「保费贵贱」列：IV/RV 比值＋日变化箭头＋三档估值标签，"
         "仅有自身期权的组主评估、一律白字；折叠区去除重复比值项，"
         "hv/溢价/平值IV 读数仍留折叠区",
+        "v0.1.6 五指标估值列：「保费贵贱」改名「整体保费贵贱」并移至全表首列"
+        "（口径不变＝平值IV÷RV）；新增下跌/上涨方向保费（虚值IV÷RV，复用"
+        "cell_valuation 三档标签与相对变化1%死区）与下跌/上涨方向溢价率"
+        "（(虚值−平值)÷RV，占RV百分比一位小数、状态三档±PREM_LABEL_DEAD=0.02"
+        "含边界、日变化用绝对差死区PREM_DEAD=0.01）；五列一律白字、仅有自身"
+        "期权的组主评估、缺值「—」不反推、前日缺「无对照」；主表共11列",
     ],
     "known_pitfalls": [
         "严禁加入方向/看多/看空/崩溃价/安全垫/买卖/抄底等含投资建议语义的词",
@@ -179,6 +186,12 @@ MODULE_INFO = {
         "各出一个 td），漏一个即整表列错位；cell_valuation 是 tri_state 的又一"
         "消费者，新增状态须同步它（ARROW 下标取值，漏即 KeyError 而 fail-soft "
         "静默丢卡）",
+        "v0.1.6(五指标估值列): 主表11列，加列/移列必须同步 thead 与行内两分支"
+        "（有/无自身期权各出五个 td），漏一个即整表列错位；溢价率可正可负可过零，"
+        "日变化必须用绝对差（prem_change_state），禁套相对变化（分母过零爆炸/变号），"
+        "也禁套 0.98/1.02 贵贱标签；整体保费分子是平值IV、方向保费分子是虚值IV，"
+        "脚注必须披露口径差异不可互替；prem_change_state 沿用五态词汇复用 ARROW，"
+        "新增状态须同步全部消费者（漏即 KeyError 而 fail-soft 静默丢卡）",
     ],
 }
 
@@ -520,6 +533,10 @@ def render(cur, prev, date, prev_date, ov_payload, idx_names, n_days):
              '（A股红涨绿跌）</span>')
     L.append('<span class="k">分组：组主＝有期权映射的宽基指数基金，'
              '成员＝行业指数基金，按实测成分股重叠覆盖率归入</span>')
+    L.append('<span class="k">估值五列（整体保费／下跌・上涨方向保费／'
+             '下跌・上涨方向溢价率）一律白字不上涨跌色；方向保费箭头按相对变化'
+             f'（死区同上），方向溢价率箭头按<b>绝对差</b>（死区 {PREM_DEAD:.2f}，'
+             '即1个百分点占RV）</span>')
     L.append('</div>')
 
     groups = build_groups(cur, ov_payload, idx_names)
@@ -535,12 +552,16 @@ def render(cur, prev, date, prev_date, ov_payload, idx_names, n_days):
         L.append('</div>')
 
         L.append('<table><thead><tr>'
+                 '<th>整体保费贵贱<br><span class="sub">隐含与已实现波动率之比</span></th>'
+                 '<th>下跌方向保费<br><span class="sub">虚值认沽IV÷已实现波动率</span></th>'
+                 '<th>上涨方向保费<br><span class="sub">虚值认购IV÷已实现波动率</span></th>'
+                 '<th>下跌方向溢价率<br><span class="sub">（虚值认沽−平值）÷已实现波动率</span></th>'
+                 '<th>上涨方向溢价率<br><span class="sub">（虚值认购−平值）÷已实现波动率</span></th>'
                  '<th>标的</th>'
                  '<th>下跌恐慌押注<br><span class="sub">近月虚值认沽隐含波动率</span></th>'
                  '<th>上涨押注<br><span class="sub">近月虚值认购隐含波动率</span></th>'
                  '<th>现货现价</th>'
                  '<th>份额变化</th>'
-                 '<th>保费贵贱<br><span class="sub">隐含与已实现波动率之比</span></th>'
                  '<th>其它信息（按价值后排）</th>'
                  '</tr></thead><tbody>')
 
@@ -569,6 +590,30 @@ def render(cur, prev, date, prev_date, ov_payload, idx_names, n_days):
             sh_txt, sh_st = tri_state(gv("share"), pv("share"), SHARE_DEAD)
 
             L.append(f'<tr class="{"owner" if is_owner else "member"}">')
+
+            # 五指标估值区（v0.1.6）：整体保费贵贱（原「保费贵贱」改名前移，
+            # 口径不变）＋下跌/上涨方向保费＋下跌/上涨方向溢价率，居全表前五列。
+            # 仅有自身期权的组主评估；两分支各出五个 td，漏一个即整表列错位。
+            # 方向保费复用 cell_valuation（三档标签＋相对变化1%死区、白字）；
+            # 溢价率用 cell_prem_rate（占RV百分比＋绝对差死区＋状态标签、白字）；
+            # 任一端缺值或分母≤0 → None → 显示「—」不反推。
+            if has_opt:
+                L.append(cell_valuation(gv("iv_hv_ratio"), pv("iv_hv_ratio")))
+                L.append(cell_valuation(
+                    dir_premium_ratio(gv("near_otm_put_iv"), gv("hv")),
+                    dir_premium_ratio(pv("near_otm_put_iv"), pv("hv"))))
+                L.append(cell_valuation(
+                    dir_premium_ratio(gv("near_otm_call_iv"), gv("hv")),
+                    dir_premium_ratio(pv("near_otm_call_iv"), pv("hv"))))
+                L.append(cell_prem_rate(
+                    dir_prem_rate(gv("near_otm_put_iv"), gv("near_atm_iv"), gv("hv")),
+                    dir_prem_rate(pv("near_otm_put_iv"), pv("near_atm_iv"), pv("hv"))))
+                L.append(cell_prem_rate(
+                    dir_prem_rate(gv("near_otm_call_iv"), gv("near_atm_iv"), gv("hv")),
+                    dir_prem_rate(pv("near_otm_call_iv"), pv("near_atm_iv"), pv("hv"))))
+            else:
+                L.append('<td class="num na">—</td>' * 5)
+
             badge = ('<span class="tag">有自身期权</span>' if has_opt
                      else '<span class="tag">无自身期权·看组主</span>')
             bs = ""
@@ -607,13 +652,6 @@ def render(cur, prev, date, prev_date, ov_payload, idx_names, n_days):
                 L.append(cell_px(f"{float(sh_cur):.2f}亿", sh_st,
                                  lambda v, d=delta: f'{v} <span class="sub">{d}</span>'))
 
-            # 保费贵贱列（v0.1.5）：仅有自身期权的组主评估；两分支各出
-            # 一个 td，漏一个即整表列错位。
-            if has_opt:
-                L.append(cell_valuation(gv("iv_hv_ratio"), pv("iv_hv_ratio")))
-            else:
-                L.append('<td class="num na">—</td>')
-
             L.append("<td>" + _other_info(r, p, has_opt) + "</td>")
             L.append("</tr>")
 
@@ -647,7 +685,8 @@ def ratio_val_label(v):
     return "接近合理"
 
 def cell_valuation(cur_v, prev_v):
-    """主表「保费贵贱」列单元格（v0.1.5）：比值读数＋日变化箭头＋三档标签。
+    """主表估值列单元格（v0.1.5 整体保费，v0.1.6 复用于下跌/上涨方向保费）：
+    比值读数＋日变化箭头＋三档标签。
 
     ★一律白字（num flat）：颜色在本卡只编码「比昨日贵/便宜」，估值标签是
     估值描述，不得上 put-*/call-*/px-* 涨跌色。solo（当日有值、对照日缺）
@@ -662,6 +701,99 @@ def cell_valuation(cur_v, prev_v):
     return (f'<td class="num flat">{f:.2f}'
             f'<span class="ar">{ARROW[st]}</span>'
             f'<span class="sub">（{ratio_val_label(cur_v)}）</span>{mark}</td>')
+
+# ---- 五指标估值区（v0.1.6：整体保费前移＋下跌/上涨方向保费与溢价率）----
+# ★落位说明：发布工具无新增常量 op（update_constant 只改既有常量），
+#   故 PREM_LABEL_DEAD/PREM_DEAD 随新函数经 insert_function_after 落位于此。
+PREM_LABEL_DEAD = 0.02   # 溢价率标签死区：[-0.02, +0.02]（占RV）含边界＝近零
+PREM_DEAD = 0.01         # 溢价率日变化死区：绝对差 ≤0.01（1个百分点占RV）无箭头
+
+
+def dir_premium_ratio(iv_otm, hv):
+    """方向保费比值＝近月虚值IV÷已实现波动率（年化）（v0.1.6）。
+
+    DPR 传 near_otm_put_iv、UPR 传 near_otm_call_iv；分子分母均直取源列
+    不反推，计算用全精度，展示两位小数（cell_valuation）。任一端缺值或
+    分母 ≤0 → None（显示「—」，不计算、不贴标签）；绝不因对照日有值反推当日。
+    """
+    iv = _as_float(iv_otm)
+    rv = _as_float(hv)
+    if iv is None or rv is None or rv <= 0:
+        return None
+    return iv / rv
+
+
+def dir_prem_rate(iv_otm, iv_atm, hv):
+    """方向溢价率＝(近月虚值IV−近月平值IV)÷已实现波动率（年化）（v0.1.6）。
+
+    DPrem 传 near_otm_put_iv、UPrem 传 near_otm_call_iv；与折叠区 pp 溢价
+    同源（pp÷100÷RV），分母统一用 RV 与方向保费同尺度。三端任一缺值或
+    分母 ≤0 → None；可正可负、可过零，绝不反推。
+    """
+    otm = _as_float(iv_otm)
+    atm = _as_float(iv_atm)
+    rv = _as_float(hv)
+    if otm is None or atm is None or rv is None or rv <= 0:
+        return None
+    return (otm - atm) / rv
+
+
+def prem_state_label(v):
+    """溢价率 → 方向溢价状态标签（v0.1.6，纯文本不上色）。
+
+    三档：>+PREM_LABEL_DEAD 正溢价；<−PREM_LABEL_DEAD 负溢价；
+    含边界之间 近零。溢价率可正可负可过零，不得套用 0.98/1.02 贵贱标签。
+    标签是估值描述，不构成买卖建议；缺值→「—」。
+    """
+    f = _as_float(v)
+    if f is None:
+        return "—"
+    if f > PREM_LABEL_DEAD:
+        return "正溢价"
+    if f < -PREM_LABEL_DEAD:
+        return "负溢价"
+    return "近零"
+
+
+def prem_change_state(cur, prev):
+    """溢价率日变化状态（v0.1.6）：用**绝对差**，不用相对变化。
+
+    溢价率可正可负、可过零，相对变化分母会爆炸或变号，故死区判据是
+    Δ=cur−prev 与 ±PREM_DEAD 比较。状态词汇沿用 tri_state 五态
+    （up/down/flat/solo/na）以复用 ARROW；当日缺→na，对照日缺→solo。
+    对照日为 0 时绝对差仍成立（与 tri_state 的 p==0 归 flat 不同，刻意：
+    绝对差判据不依赖分母，过零日照常判贵/便宜）。
+    """
+    c = _as_float(cur)
+    if c is None:
+        return "na"
+    p = _as_float(prev)
+    if p is None:
+        return "solo"
+    d = c - p
+    if d > PREM_DEAD:
+        return "up"
+    if d < -PREM_DEAD:
+        return "down"
+    return "flat"
+
+
+def cell_prem_rate(cur_v, prev_v):
+    """主表「下跌/上涨方向溢价率」列单元格（v0.1.6）。
+
+    展示占RV百分比一位小数（{:+.1%} RV）＋绝对差箭头（死区 PREM_DEAD）
+    ＋三档状态标签（±PREM_LABEL_DEAD 含边界）。一律白字（num flat）：
+    颜色只编码「比昨日贵/便宜」，状态标签不上涨跌色；solo 标「无对照」
+    无箭头；na 显示「—」绝不反推。
+    """
+    st = prem_change_state(cur_v, prev_v)
+    if st == "na":
+        return '<td class="num na">—</td>'
+    f = _as_float(cur_v)
+    mark = '<span class="sub"> 无对照</span>' if st == "solo" else ""
+    return (f'<td class="num flat">{f:+.1%} RV'
+            f'<span class="ar">{ARROW[st]}</span>'
+            f'<span class="sub">（{prem_state_label(cur_v)}）</span>{mark}</td>')
 
 def _other_info(r, p, has_opt):
     """其它信息按价值依次后排（折叠，不铺开）。指标名一律中文。
@@ -725,8 +857,8 @@ def _other_info(r, p, has_opt):
                      f'{n(r.get("near_atm_iv"), "{:.2%}")}{ARROW[atm_s]}</b>'
                      f'{mk(atm_s)}</span>')
 
-        # v0.1.5：IV/RV 比＋估值标签＋日变化箭头已升主表「保费贵贱」列
-        # （cell_valuation），折叠区不再重复；hv/溢价/平值IV 仍留此处。
+        # v0.1.5：IV/RV 比＋估值标签＋日变化箭头已升主表「整体保费贵贱」列
+        # （cell_valuation，v0.1.6 改名前移），折叠区不再重复；hv/溢价/平值IV 仍留此处。
 
         parts.append(f'<span>已实现波动率（年化） '
                      f'<b>{n(r.get("hv"), "{:.2%}")}</b></span>')
@@ -827,15 +959,31 @@ def _footnote(ov_payload, groups, idx_names, n_days):
     L.append(f"历史特征表实测样本 <b>{n_days}</b> 个交易日，"
              "<b>分位判据全线冷启动</b>（分位窗口阈值 60 日），"
              "故本卡只用<b>绝对水平与日变化</b>，不用历史分位。<br>")
-    L.append("<b>估值标签口径（v0.1.4 新增，v0.1.5 升主表列）</b><br>")
-    L.append(f"「隐含与已实现波动率之比」＝近月平值隐含波动率 ÷ 已实现波动率"
-             f"（年化）。估值标签三档：比值 &lt;{1 - RATIO_DEAD:.2f} 偏便宜、"
+    L.append("<b>估值标签口径（v0.1.4 新增，v0.1.5 升主表列，v0.1.6 五指标并排）</b><br>")
+    L.append(f"「整体保费贵贱」（原「保费贵贱」，v0.1.6 改名并移至首列，口径不变）"
+             f"＝近月平值隐含波动率 ÷ 已实现波动率（年化）。估值标签三档：比值 &lt;{1 - RATIO_DEAD:.2f} 偏便宜、"
              f"&gt;{1 + RATIO_DEAD:.2f} 略贵、其间（含边界）接近合理；"
              f"缺值显示「—」。<b>标签是估值描述，不构成买卖建议</b>；"
              "颜色仍只编码「比昨日贵／便宜」，标签不上涨跌色。<br>")
-    L.append("主表「保费贵贱」列展示该比值（两位小数）＋日变化箭头＋估值标签，"
+    L.append("主表「整体保费贵贱」列展示该比值（两位小数）＋日变化箭头＋估值标签，"
              "仅有自身期权的组主评估；一律白字不上涨跌色，"
              "「无对照」语义同上。<br>")
+    L.append("「下跌方向保费」＝近月虚值认沽IV ÷ 已实现波动率（年化），"
+             "「上涨方向保费」＝近月虚值认购IV ÷ 已实现波动率（年化）"
+             "（v0.1.6 新增）：为下跌保护／上涨敞口付的绝对保费相对已实现波动率的倍数，"
+             "三档标签、日变化箭头（相对变化 1% 死区）与白字纪律同整体保费；"
+             "分子或分母缺值显示「—」、前一日缺值标「无对照」。"
+             "注意整体保费分子是平值IV、方向保费分子是虚值IV，口径不同不可互替。<br>")
+    L.append("「下跌方向溢价率」＝（近月虚值认沽IV − 近月平值IV）÷ 已实现波动率（年化），"
+             "「上涨方向溢价率」＝（近月虚值认购IV − 近月平值IV）÷ 已实现波动率（年化）"
+             "（v0.1.6 新增）：方向侧相对平值的额外要价占已实现波动率的比例，"
+             "与折叠区「认沽／认购溢价（pp）」同源（pp÷100÷RV），分母统一用 RV。"
+             "展示为占RV百分比（一位小数）；可正可负可过零，故不套用贵贱标签，"
+             f"状态三档：&gt;+{PREM_LABEL_DEAD:.0%} RV 正溢价、&lt;−{PREM_LABEL_DEAD:.0%} RV 负溢价、"
+             "其间（含边界）近零；日变化用<b>绝对差</b>（不用相对变化），"
+             f"死区 {PREM_DEAD:.2f}（即 {PREM_DEAD:.0%} RV），超出才上箭头。"
+             "±2% RV 标签阈值与 0.01 绝对差死区为 v0.1.6 新口径（已确认上线），"
+             "调整须走发布流程改常量。三端任一缺值显示「—」、前一日缺值标「无对照」。<br>")
     L.append("「已实现波动率（年化）」直接取特征表源列（采集口径），"
              "不做反推；「认沽溢价／认购溢价」＝近月虚值认沽（认购）IV − "
              "近月平值IV，以百分点（pp）计，任一端缺值显示「—」，"
