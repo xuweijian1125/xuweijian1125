@@ -24,3 +24,5 @@ backups/
 # 系统文件
 Thumbs.db
 desktop.ini
+
+scripts/_verify.py

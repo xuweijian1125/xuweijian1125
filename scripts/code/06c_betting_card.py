@@ -55,7 +55,7 @@ from typing import List, Optional, Tuple
 
 import pandas as pd
 
-SCRIPT_VERSION = "0.1.6"
+SCRIPT_VERSION = "0.1.7"
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -128,6 +128,7 @@ MODULE_INFO = {
         "render", "_other_info", "_cls", "_footnote", "ratio_val_label",
         "cell_valuation", "dir_premium_ratio", "dir_prem_rate",
         "prem_state_label", "prem_change_state", "cell_prem_rate",
+        "premium_band", "cell_mainnet", "follow_stats_table",
     ],
     "preserved_features": [
         "只呈现风险定价痕迹，不含方向判断/买卖建议/价格预测",
@@ -153,6 +154,14 @@ MODULE_INFO = {
         "（(虚值−平值)÷RV，占RV百分比一位小数、状态三档±PREM_LABEL_DEAD=0.02"
         "含边界、日变化用绝对差死区PREM_DEAD=0.01）；五列一律白字、仅有自身"
         "期权的组主评估、缺值「—」不反推、前日缺「无对照」；主表共11列",
+        "v0.1.7 排版改版＋统计模块：五项估值从主表列移入每组组头汇总条"
+        "（premium_band，sticky 锁定组顶；__other__ 兜底组无组主不出条）；"
+        "主表 7 列新序：标的→现货现价（价格涨跌）→份额变化→主力净比→"
+        "下跌恐慌押注→上涨押注→其它信息；主力净比＝mainnet 源列直显"
+        "（cell_mainnet，正红负绿零白、当日快照无箭头）；卡片底部新增"
+        "follow_stats_table 统计模块：六组主×五项指标 Δ保费（绝对差）与"
+        "价格涨跌的同日/次日 Pearson 相关＋配对数，n<FOLLOW_MIN_N=5 显「—」，"
+        "池化行合并六组主；只读观测、相关≠因果、不构成买卖建议",
     ],
     "known_pitfalls": [
         "严禁加入方向/看多/看空/崩溃价/安全垫/买卖/抄底等含投资建议语义的词",
@@ -192,6 +201,13 @@ MODULE_INFO = {
         "也禁套 0.98/1.02 贵贱标签；整体保费分子是平值IV、方向保费分子是虚值IV，"
         "脚注必须披露口径差异不可互替；prem_change_state 沿用五态词汇复用 ARROW，"
         "新增状态须同步全部消费者（漏即 KeyError 而 fail-soft 静默丢卡）",
+        "v0.1.7(组头条＋统计): CSS .group 的 overflow:hidden 会废掉 sticky，"
+        "EXTRA_CSS 必须覆盖为 visible（CSS 是多行常量，update_constant 只支持"
+        "单行赋值，故新样式走 EXTRA_CSS 常量随新函数块落位＋render 拼接）；"
+        "主表 7 列，移列/删列必须同步 thead 与行内各分支出齐 td；组头条复用 "
+        "cell_valuation/cell_prem_rate，缺值与无对照语义同主表；统计模块自读"
+        "全历史且必须按 data_date 截断（防未来数据泄漏），异常只如实披露不伪造，"
+        "措辞只用相关性/跟随观测，禁因果检验术语与方向结论",
     ],
 }
 
@@ -510,7 +526,7 @@ def render(cur, prev, date, prev_date, ov_payload, idx_names, n_days):
     """拼装整页网页内容。n_days＝历史特征表实测交易日数（脚注用，不写死）。"""
     L = []
     L.append("<!DOCTYPE html><html lang=zh-CN><head><meta charset=utf-8>")
-    L.append(f"<title>期权押注解读卡 {date}</title><style>{CSS}</style></head><body>")
+    L.append(f"<title>期权押注解读卡 {date}</title><style>{CSS}{EXTRA_CSS}</style></head><body>")
     L.append(f"<h1>期权押注解读卡 · {date}</h1>")
     L.append(f'<div class="meta">数据日 <b>{date}</b>（对照前一日 <b>{prev_date}</b>）'
              f' ｜ 标的 <b>{len(cur)}</b> 只 ｜ 有自身期权 <b>{int((cur.has_option == 1).sum())}</b> 只'
@@ -533,10 +549,13 @@ def render(cur, prev, date, prev_date, ov_payload, idx_names, n_days):
              '（A股红涨绿跌）</span>')
     L.append('<span class="k">分组：组主＝有期权映射的宽基指数基金，'
              '成员＝行业指数基金，按实测成分股重叠覆盖率归入</span>')
-    L.append('<span class="k">估值五列（整体保费／下跌・上涨方向保费／'
-             '下跌・上涨方向溢价率）一律白字不上涨跌色；方向保费箭头按相对变化'
-             f'（死区同上），方向溢价率箭头按<b>绝对差</b>（死区 {PREM_DEAD:.2f}，'
-             '即1个百分点占RV）</span>')
+    L.append('<span class="k">估值五项（整体保费／下跌・上涨方向保费／'
+             '下跌・上涨方向溢价率）在每组顶部汇总条（锁定组顶），一律白字不上涨跌色；'
+             '方向保费箭头按相对变化（死区同上），方向溢价率箭头按<b>绝对差</b>'
+             f'（死区 {PREM_DEAD:.2f}，即1个百分点占RV）</span>')
+    L.append('<span class="k">主力净比＝主力净额÷自由流通市值（官方口径）：'
+             '<span class="px-up">红＝净流入</span> '
+             '<span class="px-down">绿＝净流出</span>，当日快照无对照</span>')
     L.append('</div>')
 
     groups = build_groups(cur, ov_payload, idx_names)
@@ -544,24 +563,27 @@ def render(cur, prev, date, prev_date, ov_payload, idx_names, n_days):
     for gcode, g in groups:
         owner = None if gcode == "__other__" else gcode
         L.append('<div class="group">')
+        L.append('<div class="gtop">')
         L.append(f'<div class="ghead"><div class="gt">{g["name"]}'
                  + (f'<span class="cd">{gcode}</span>' if owner else "")
                  + f'<span class="cd">（组内 {len(g["members"]) + (1 if owner else 0)} 只）</span></div>')
         if g.get("basis"):
             L.append(f'<div class="gb">{g["basis"]}</div>')
         L.append('</div>')
+        # 组头保费汇总条（v0.1.7）：五项估值锁定组顶；兜底组无组主不出条
+        if owner is not None and owner in cur.index:
+            r0 = cur.loc[owner]
+            p0 = prev.loc[owner] if owner in prev.index else None
+            L.append(premium_band(r0, p0))
+        L.append('</div>')
 
         L.append('<table><thead><tr>'
-                 '<th>整体保费贵贱<br><span class="sub">隐含与已实现波动率之比</span></th>'
-                 '<th>下跌方向保费<br><span class="sub">虚值认沽IV÷已实现波动率</span></th>'
-                 '<th>上涨方向保费<br><span class="sub">虚值认购IV÷已实现波动率</span></th>'
-                 '<th>下跌方向溢价率<br><span class="sub">（虚值认沽−平值）÷已实现波动率</span></th>'
-                 '<th>上涨方向溢价率<br><span class="sub">（虚值认购−平值）÷已实现波动率</span></th>'
                  '<th>标的</th>'
+                 '<th>现货现价<br><span class="sub">价格涨跌</span></th>'
+                 '<th>份额变化</th>'
+                 '<th>主力净比<br><span class="sub">主力净额÷自由流通市值</span></th>'
                  '<th>下跌恐慌押注<br><span class="sub">近月虚值认沽隐含波动率</span></th>'
                  '<th>上涨押注<br><span class="sub">近月虚值认购隐含波动率</span></th>'
-                 '<th>现货现价</th>'
-                 '<th>份额变化</th>'
                  '<th>其它信息（按价值后排）</th>'
                  '</tr></thead><tbody>')
 
@@ -591,29 +613,6 @@ def render(cur, prev, date, prev_date, ov_payload, idx_names, n_days):
 
             L.append(f'<tr class="{"owner" if is_owner else "member"}">')
 
-            # 五指标估值区（v0.1.6）：整体保费贵贱（原「保费贵贱」改名前移，
-            # 口径不变）＋下跌/上涨方向保费＋下跌/上涨方向溢价率，居全表前五列。
-            # 仅有自身期权的组主评估；两分支各出五个 td，漏一个即整表列错位。
-            # 方向保费复用 cell_valuation（三档标签＋相对变化1%死区、白字）；
-            # 溢价率用 cell_prem_rate（占RV百分比＋绝对差死区＋状态标签、白字）；
-            # 任一端缺值或分母≤0 → None → 显示「—」不反推。
-            if has_opt:
-                L.append(cell_valuation(gv("iv_hv_ratio"), pv("iv_hv_ratio")))
-                L.append(cell_valuation(
-                    dir_premium_ratio(gv("near_otm_put_iv"), gv("hv")),
-                    dir_premium_ratio(pv("near_otm_put_iv"), pv("hv"))))
-                L.append(cell_valuation(
-                    dir_premium_ratio(gv("near_otm_call_iv"), gv("hv")),
-                    dir_premium_ratio(pv("near_otm_call_iv"), pv("hv"))))
-                L.append(cell_prem_rate(
-                    dir_prem_rate(gv("near_otm_put_iv"), gv("near_atm_iv"), gv("hv")),
-                    dir_prem_rate(pv("near_otm_put_iv"), pv("near_atm_iv"), pv("hv"))))
-                L.append(cell_prem_rate(
-                    dir_prem_rate(gv("near_otm_call_iv"), gv("near_atm_iv"), gv("hv")),
-                    dir_prem_rate(pv("near_otm_call_iv"), pv("near_atm_iv"), pv("hv"))))
-            else:
-                L.append('<td class="num na">—</td>' * 5)
-
             badge = ('<span class="tag">有自身期权</span>' if has_opt
                      else '<span class="tag">无自身期权·看组主</span>')
             bs = ""
@@ -624,12 +623,6 @@ def render(cur, prev, date, prev_date, ov_payload, idx_names, n_days):
                 bs = f'<div class="basis">{rel} {btxt}</div>'
             L.append(f'<td><span class="nm">{nm}</span>'
                      f'<span class="cd">{code}</span><br>{badge}{bs}</td>')
-
-            if has_opt:
-                L.append(cell_bet(gv("near_otm_put_iv"), pv("near_otm_put_iv"), "put"))
-                L.append(cell_bet(gv("near_otm_call_iv"), pv("near_otm_call_iv"), "call"))
-            else:
-                L.append('<td class="num na">—</td><td class="num na">—</td>')
 
             # 现价单元格：数字用收盘价，箭头与颜色用涨跌幅
             if close is None or pd.isna(close):
@@ -652,11 +645,23 @@ def render(cur, prev, date, prev_date, ov_payload, idx_names, n_days):
                 L.append(cell_px(f"{float(sh_cur):.2f}亿", sh_st,
                                  lambda v, d=delta: f'{v} <span class="sub">{d}</span>'))
 
+            # 主力净比列（v0.1.7）：官方口径当日快照，正＝净流入红、负＝净流出绿
+            L.append(cell_mainnet(gv("mainnet")))
+
+            # 押注两列（v0.1.7 列序后移：价格→份额→主力净比→押注）
+            if has_opt:
+                L.append(cell_bet(gv("near_otm_put_iv"), pv("near_otm_put_iv"), "put"))
+                L.append(cell_bet(gv("near_otm_call_iv"), pv("near_otm_call_iv"), "call"))
+            else:
+                L.append('<td class="num na">—</td><td class="num na">—</td>')
+
             L.append("<td>" + _other_info(r, p, has_opt) + "</td>")
             L.append("</tr>")
 
         L.append("</tbody></table></div>")
 
+    # 底部统计模块（v0.1.7）：保费日变动与价格涨跌的跟随关系观测
+    L.append(follow_stats_table(date))
     L.append(_footnote(ov_payload, groups, idx_names, n_days))
     L.append("</body></html>")
     return "\n".join(L)
@@ -795,6 +800,206 @@ def cell_prem_rate(cur_v, prev_v):
             f'<span class="ar">{ARROW[st]}</span>'
             f'<span class="sub">（{prem_state_label(cur_v)}）</span>{mark}</td>')
 
+# ---- 组头条＋主力净比＋底部统计（v0.1.7）----
+# ★落位说明：发布工具无新增常量 op（update_constant 只改既有常量），
+#   故 EXTRA_CSS/FOLLOW_MIN_N 随新函数经 insert_function_after 落位于此。
+# ★CSS .group 的 overflow:hidden 会废掉 position:sticky（祖先 overflow 非
+#   visible 时 sticky 失效），必须覆盖为 visible；新样式经 render 拼接生效。
+EXTRA_CSS = """
+/* v0.1.7 组顶锁定：sticky 要求祖先无 overflow:hidden */
+.group{overflow:visible}
+.gtop{position:sticky;top:0;z-index:3;background:#1b222d;
+      border-bottom:1px solid #232b38;border-radius:8px 8px 0 0}
+.gtop .ghead{border-bottom:none}
+.band{padding:0 14px 8px;background:#1b222d}
+.band .bt{font-size:11px;color:#7f8899;padding:2px 0 4px}
+.band th{padding:4px 12px;font-size:11px}
+.band td{padding:5px 12px;border-bottom:none}
+"""
+FOLLOW_MIN_N = 5   # 统计模块最小配对样本数：n<5 显示「—」不给相关系数
+
+
+def premium_band(r, p):
+    """组头保费汇总条（v0.1.7）：五项估值单行小表，随 gtop 锁定组顶。
+
+    复用 cell_valuation（整体保费＋下跌/上涨方向保费）与 cell_prem_rate
+    （下跌/上涨方向溢价率），口径、缺值「—」、前日缺「无对照」、白字纪律
+    与 v0.1.6 主表列完全一致，仅展示位置从行内列移入组头。r＝组主当日行，
+    p＝组主前一日行（可为 None）；无组主的兜底组由 render 决定不调用本函数。
+    """
+    def gv(f):
+        """取当日字段值。"""
+        return r.get(f)
+
+    def pv(f):
+        """取前一日字段值（无前一日数据时返回空）。"""
+        return p.get(f) if p is not None else None
+
+    L = ['<div class="band"><div class="bt">组主保费汇总（估值五项·白字不上涨跌色）</div>',
+         '<table><thead><tr>'
+         '<th>整体保费贵贱<br><span class="sub">隐含与已实现波动率之比</span></th>'
+         '<th>下跌方向保费<br><span class="sub">虚值认沽IV÷已实现波动率</span></th>'
+         '<th>上涨方向保费<br><span class="sub">虚值认购IV÷已实现波动率</span></th>'
+         '<th>下跌方向溢价率<br><span class="sub">（虚值认沽−平值）÷已实现波动率</span></th>'
+         '<th>上涨方向溢价率<br><span class="sub">（虚值认购−平值）÷已实现波动率</span></th>'
+         '</tr></thead><tbody><tr>']
+    L.append(cell_valuation(gv("iv_hv_ratio"), pv("iv_hv_ratio")))
+    L.append(cell_valuation(
+        dir_premium_ratio(gv("near_otm_put_iv"), gv("hv")),
+        dir_premium_ratio(pv("near_otm_put_iv"), pv("hv"))))
+    L.append(cell_valuation(
+        dir_premium_ratio(gv("near_otm_call_iv"), gv("hv")),
+        dir_premium_ratio(pv("near_otm_call_iv"), pv("hv"))))
+    L.append(cell_prem_rate(
+        dir_prem_rate(gv("near_otm_put_iv"), gv("near_atm_iv"), gv("hv")),
+        dir_prem_rate(pv("near_otm_put_iv"), pv("near_atm_iv"), pv("hv"))))
+    L.append(cell_prem_rate(
+        dir_prem_rate(gv("near_otm_call_iv"), gv("near_atm_iv"), gv("hv")),
+        dir_prem_rate(pv("near_otm_call_iv"), pv("near_atm_iv"), pv("hv"))))
+    L.append('</tr></tbody></table></div>')
+    return "".join(L)
+
+
+def cell_mainnet(v):
+    """主力净比列单元格（v0.1.7）：官方口径＝主力净额÷自由流通市值×100。
+
+    源列 mainnet 已是百分比单位，直显 {:+.2f}%；正＝净流入（红）、
+    负＝净流出（绿）、零＝白，沿用 A股红涨绿跌配色语义（资金进＝红）。
+    当日快照、无对照日概念，不上箭头；缺值→「—」不反推。
+    """
+    f = _as_float(v)
+    if f is None:
+        return '<td class="num na">—</td>'
+    cls = "px-up" if f > 0 else ("px-down" if f < 0 else "px-flat")
+    return f'<td class="num {cls}">{f:+.2f}%</td>'
+
+
+def follow_stats_table(data_date):
+    """底部统计模块（v0.1.7）：保费日变动与价格涨跌的跟随关系观测。
+
+    口径（只读观测，不构成买卖建议）：
+    - 样本＝六个有自身期权的组主（BROAD_INDEX），逐日配对；行业成员无自身
+      期权、无保费可测，不入统计。数据截至 data_date（含），防未来数据泄漏。
+    - Δ保费＝当日指标−前一交易日指标（绝对差，五项指标各自算）；
+      价格＝当日 chg（源列涨跌幅，%）。
+    - 同日口径：（Δ指标_T，chg_T）；次日口径：（Δ指标_T，chg_T+1），
+      T+1 为表内下一交易日，不跨缺失日硬凑。
+    - 格＝Pearson 相关系数 r（两位小数）＋配对数 n；n<FOLLOW_MIN_N → 「—」。
+      池化行＝六组主全部配对合并后再算 r。
+    - 任一端缺值的日期不配对、不反推。相关不等于因果，样本有限，只作观测
+      参考。任何异常→如实披露，不以估算或占位数值填充（不伪造）。
+    """
+    title = "统计观测 · 保费变动与价格涨跌的跟随关系"
+    try:
+        hist = PROJECT_ROOT.joinpath(*FEATURES_REL)
+        h = pd.read_parquet(hist)
+        h["date"] = h["date"].astype(str)
+        h = h[h["date"] <= str(data_date)]
+        h["code"] = h["code"].astype(str)
+        codes = list(BROAD_INDEX.keys())
+        labels = ["整体保费", "下跌方向保费", "上涨方向保费",
+                  "下跌方向溢价率", "上涨方向溢价率"]
+
+        def metrics_of(rec):
+            """单行 → 五项指标值（缺值 None，复用主表同口径函数）。"""
+            return [
+                _as_float(rec.get("iv_hv_ratio")),
+                dir_premium_ratio(rec.get("near_otm_put_iv"), rec.get("hv")),
+                dir_premium_ratio(rec.get("near_otm_call_iv"), rec.get("hv")),
+                dir_prem_rate(rec.get("near_otm_put_iv"),
+                              rec.get("near_atm_iv"), rec.get("hv")),
+                dir_prem_rate(rec.get("near_otm_call_iv"),
+                              rec.get("near_atm_iv"), rec.get("hv")),
+            ]
+
+        def pearson(pairs):
+            """（r, n）：样本不足或任一侧零方差 → r=None（不给假读数）。"""
+            n = len(pairs)
+            if n < FOLLOW_MIN_N:
+                return None, n
+            mx = sum(x for x, _ in pairs) / n
+            my = sum(y for _, y in pairs) / n
+            sx = sum((x - mx) ** 2 for x, _ in pairs)
+            sy = sum((y - my) ** 2 for _, y in pairs)
+            if sx <= 0 or sy <= 0:
+                return None, n
+            sxy = sum((x - mx) * (y - my) for x, y in pairs)
+            return sxy / (sx ** 0.5 * sy ** 0.5), n
+
+        def fmt_cell(rn):
+            """相关系数格：白字不上涨跌色（颜色只编码比昨日贵/便宜）。"""
+            r, n = rn
+            if r is None:
+                return f'<td class="num na">—<span class="sub">（n={n}）</span></td>'
+            return f'<td class="num flat">{r:+.2f}<span class="sub">（n={n}）</span></td>'
+
+        same_pool = [[] for _ in range(5)]
+        next_pool = [[] for _ in range(5)]
+        per_code = {}
+        for code in codes:
+            sub = h[h["code"] == code].sort_values("date")
+            if sub.empty:
+                continue
+            recs = sub.to_dict("records")
+            nm = str(recs[-1].get("name") or code)
+            ms = [metrics_of(rec) for rec in recs]
+            chgs = [_as_float(rec.get("chg")) for rec in recs]
+            cs = [[] for _ in range(5)]
+            cn = [[] for _ in range(5)]
+            for i in range(1, len(recs)):
+                for k in range(5):
+                    a, b = ms[i - 1][k], ms[i][k]
+                    if a is None or b is None:
+                        continue
+                    d = b - a
+                    if chgs[i] is not None:
+                        cs[k].append((d, chgs[i]))
+                        same_pool[k].append((d, chgs[i]))
+                    if i + 1 < len(recs) and chgs[i + 1] is not None:
+                        cn[k].append((d, chgs[i + 1]))
+                        next_pool[k].append((d, chgs[i + 1]))
+            per_code[code] = (nm, cs, cn)
+
+        def build_table(caption, which):
+            T = [f'<div class="gb" style="padding:8px 14px 0">{caption}</div>',
+                 '<table><thead><tr><th>标的（组主）</th>'
+                 + "".join(f'<th>{lbl}</th>' for lbl in labels)
+                 + '</tr></thead><tbody>']
+            for code in codes:
+                if code not in per_code:
+                    continue
+                nm, cs, cn = per_code[code]
+                pl = cs if which == "same" else cn
+                T.append(f'<tr class="member"><td><span class="nm">{nm}</span>'
+                         f'<span class="cd">{code}</span></td>')
+                for k in range(5):
+                    T.append(fmt_cell(pearson(pl[k])))
+                T.append('</tr>')
+            pool = same_pool if which == "same" else next_pool
+            T.append('<tr class="owner"><td><span class="nm">六组主池化</span></td>')
+            for k in range(5):
+                T.append(fmt_cell(pearson(pool[k])))
+            T.append('</tr></tbody></table>')
+            return "".join(T)
+
+        L = ['<div class="group">',
+             f'<div class="ghead"><div class="gt">{title}</div>'
+             f'<div class="gb">样本＝六个有自身期权的组主（行业成员无保费可测，不入统计）；'
+             f'数据截至 {data_date}（含）。Δ保费＝当日指标−前一交易日指标（绝对差）；'
+             f'价格＝当日涨跌幅（源列）。格内＝Pearson 相关系数 r（配对数 n）；'
+             f'n&lt;{FOLLOW_MIN_N} 显示「—」。相关不等于因果，样本有限，'
+             f'只作观测参考，不构成买卖建议。</div></div>',
+             build_table("同日口径：Δ保费（T日） vs 价格涨跌（T日）", "same"),
+             build_table("次日口径：Δ保费（T日） vs 价格涨跌（T+1日，下一交易日）", "next"),
+             '</div>']
+        return "".join(L)
+    except Exception as e:                      # noqa: BLE001
+        return ('<div class="group"><div class="ghead">'
+                f'<div class="gt">{title}</div>'
+                f'<div class="gb"><span class="warn">⚠ 本模块本次未能生成'
+                f'（{type(e).__name__}），如实披露，不以估算或占位数值填充。'
+                f'</span></div></div></div>')
+
 def _other_info(r, p, has_opt):
     """其它信息按价值依次后排（折叠，不铺开）。指标名一律中文。
 
@@ -858,7 +1063,8 @@ def _other_info(r, p, has_opt):
                      f'{mk(atm_s)}</span>')
 
         # v0.1.5：IV/RV 比＋估值标签＋日变化箭头已升主表「整体保费贵贱」列
-        # （cell_valuation，v0.1.6 改名前移），折叠区不再重复；hv/溢价/平值IV 仍留此处。
+        # （cell_valuation，v0.1.6 改名前移，v0.1.7 移入组顶汇总条），
+        # 折叠区不再重复；hv/溢价/平值IV 仍留此处。
 
         parts.append(f'<span>已实现波动率（年化） '
                      f'<b>{n(r.get("hv"), "{:.2%}")}</b></span>')
@@ -879,7 +1085,7 @@ def _other_info(r, p, has_opt):
             parts.append(f'<span>近远月背离形态 <b>{dp}</b>（未验证）</span>')
     else:
         parts.append('<span class="sub">无自身期权：以上押注列不适用，'
-                     '本行仅显示现货与份额；期权侧请看组主</span>')
+                     '本行仅显示现货、份额与主力净比；期权侧请看组主</span>')
 
     # 全标的通用：资金与成交
     parts.append(f'<span>量比 <b>{n(r.get("volratio"), "{:.2f}")}</b>'
@@ -960,12 +1166,13 @@ def _footnote(ov_payload, groups, idx_names, n_days):
              "<b>分位判据全线冷启动</b>（分位窗口阈值 60 日），"
              "故本卡只用<b>绝对水平与日变化</b>，不用历史分位。<br>")
     L.append("<b>估值标签口径（v0.1.4 新增，v0.1.5 升主表列，v0.1.6 五指标并排）</b><br>")
-    L.append(f"「整体保费贵贱」（原「保费贵贱」，v0.1.6 改名并移至首列，口径不变）"
+    L.append(f"「整体保费贵贱」（原「保费贵贱」，v0.1.6 改名，v0.1.7 起随五项估值移入组顶汇总条，口径不变）"
              f"＝近月平值隐含波动率 ÷ 已实现波动率（年化）。估值标签三档：比值 &lt;{1 - RATIO_DEAD:.2f} 偏便宜、"
              f"&gt;{1 + RATIO_DEAD:.2f} 略贵、其间（含边界）接近合理；"
              f"缺值显示「—」。<b>标签是估值描述，不构成买卖建议</b>；"
              "颜色仍只编码「比昨日贵／便宜」，标签不上涨跌色。<br>")
-    L.append("主表「整体保费贵贱」列展示该比值（两位小数）＋日变化箭头＋估值标签，"
+    L.append("「整体保费贵贱」读数（两位小数）＋日变化箭头＋估值标签自 v0.1.7 起"
+             "在每组顶部汇总条展示（锁定组顶，随滚动常驻），"
              "仅有自身期权的组主评估；一律白字不上涨跌色，"
              "「无对照」语义同上。<br>")
     L.append("「下跌方向保费」＝近月虚值认沽IV ÷ 已实现波动率（年化），"
@@ -990,6 +1197,20 @@ def _footnote(ov_payload, groups, idx_names, n_days):
              "只给读数、不下局部贵贱结论。<br>")
     L.append("<br>")
 
+    L.append("「主力净比」（v0.1.7 新增列）＝主力净额 ÷ 自由流通市值 ×100，"
+             "直接取特征表源列（官方口径），单位为%；正＝净流入（红）、"
+             "负＝净流出（绿）、零＝白，沿用 A股红涨绿跌配色；当日快照、"
+             "无对照日概念故不上箭头，缺值显示「—」。<br>")
+    L.append("<b>底部统计模块口径（v0.1.7 新增）</b><br>")
+    L.append("统计对象＝六个有自身期权的组主（行业成员无自身期权、无保费可测，"
+             "不入统计）；数据截至本卡数据日（含）。Δ保费＝当日指标−前一交易日"
+             "指标（<b>绝对差</b>，五项指标各自计算）；价格＝当日涨跌幅（源列）。"
+             "同日口径配对（Δ保费_T，价格_T），次日口径配对（Δ保费_T，价格_T+1，"
+             "T+1 为表内下一交易日）。格内为 Pearson 相关系数 r（两位小数）与"
+             f"配对数 n；n&lt;{FOLLOW_MIN_N} 显示「—」；池化行＝六组主配对合并。"
+             "任一端缺值的日期不配对、不反推。<b>相关不等于因果</b>，样本有限，"
+             "读数只作观测参考，<b>不构成买卖建议</b>；模块异常时如实披露，"
+             "不以占位数值填充。<br>")
     L.append("死区阈值（押注 "
              f"{DEAD_ZONE:.0%}、份额 {SHARE_DEAD:.1%}）、颜色语义、"
              f"归组门槛（{MIN_COV:.0%}）、价值排序<b>沿用原型原值，已确认为本卡既定口径</b>；"

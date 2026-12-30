@@ -156,34 +156,42 @@ def _mk_frame(code, has_opt, ratio):
 
 
 def test_render_adds_valuation_column_without_misalignment(mod):
-    """主表加列同步锁（v0.1.6）：thead 与行内两分支各出 td，每表 11 列、
-    每行恰 11 个 td；组主行有读数＋标签，无期权行「—」。"""
+    """排版同步锁（v0.1.7）：组头条恰 5 个 td，主表 7 列、每行恰 7 个 td。
+
+    ★v0.1.6 的「主表 11 列」已被 v0.1.7 取代（五项估值移入组顶汇总条），本用例
+    随之改锁新结构；列数与 td 数必须成对锁死——移列/删列漏改任一分支即整表错位。
+    """
     cur = pd.concat([_mk_frame("510050", 1, 1.07),
                      _mk_frame("512880", 0, None)])
     prev = cur.iloc[0:0]
     html = mod.render(cur, prev, "20261229", "20261228", {}, {}, 37)
-    assert html.count("<th>整体保费贵贱") == 2   # 两个分组各一个表头
-    assert html.count("<th>") == 22             # 每表 11 列
-    bodies = html.split("<tbody>")[1:]
-    for b in bodies:
-        assert b.split("</tbody>")[0].count("<td") == 11, "行内 td 数与表头不齐"
-    assert "1.07" in bodies[0] and "略贵" in bodies[0]
-    assert '<td class="num na">—</td>' in bodies[1]
+    assert html.count("<th>整体保费贵贱") == 1   # 估值项只在组头条出现一次
+    # 夹具会形成两个分组（组主组＋兜底组）⇒ 主表表头随分组各出一个。
+    assert html.count("<th>主力净比") == 2
+    bodies = [b.split("</tbody>")[0] for b in html.split("<tbody>")[1:]]
+    # bodies[0]＝组头条（兜底组无组主不出条），[1][2]＝两个分组的主表；
+    # 底部统计模块另有表格，不纳入本用例的列数对账。
+    band = bodies[0]
+    assert band.count("<td") == 5, "组头条不是五项"
+    assert "1.07" in band and "略贵" in band     # 组主估值读数已移到组头条
+    main_rows = [seg for body in bodies[1:3] for seg in body.split("<tr")[1:]]
+    assert main_rows, "主表没有数据行"
+    for seg in main_rows:
+        assert seg.count("<td") == 7, "主表行内 td 数与表头不齐"
+    assert '<td class="num na">—</td>' in "".join(main_rows)   # 缺值不反推
 
 
 def test_render_column_order_valuation_first(mod):
-    """v0.1.6 列序锁：整体保费居全表第 1 列，四新列依次排开，标的第 6。"""
+    """v0.1.7 主表列序锁：标的→现货现价→份额变化→主力净比→押注两列→其它信息。"""
     cur = pd.concat([_mk_frame("510050", 1, 1.07),
                      _mk_frame("512880", 0, None)])
     prev = cur.iloc[0:0]
     html = mod.render(cur, prev, "20261229", "20261228", {}, {}, 37)
-    thead = html.split("<thead>")[1].split("</thead>")[0]
+    thead = html.split("<thead>")[2].split("</thead>")[0]   # [1]组头条 [2]主表
     import re
     names = re.findall(r"<th>([^<]+)", thead)
-    assert names == ["整体保费贵贱", "下跌方向保费", "上涨方向保费",
-                     "下跌方向溢价率", "上涨方向溢价率", "标的",
-                     "下跌恐慌押注", "上涨押注", "现货现价", "份额变化",
-                     "其它信息（按价值后排）"]
+    assert names == ["标的", "现货现价", "份额变化", "主力净比",
+                     "下跌恐慌押注", "上涨押注", "其它信息（按价值后排）"]
 
 
 def test_render_five_metric_values(mod):
@@ -312,7 +320,10 @@ def test_footnote_discloses_valuation_bands(mod):
     assert "已实现波动率（年化）" in html
     assert "不做反推" in html
     assert "百分点" in html
-    assert "主表「整体保费贵贱」列" in html        # v0.1.6 改名后披露
+    # v0.1.7：五项估值已从主表列移入组顶汇总条，披露须跟随改口径（旧文案
+    # 「主表「整体保费贵贱」列」已随改版删除，此处锁定新位置表述）。
+    assert "每组顶部汇总条" in html
+    assert "v0.1.7" in html
 
 
 def test_footnote_keeps_locked_legacy_paragraphs(mod):
@@ -477,3 +488,186 @@ def test_footnote_discloses_five_metrics(mod):
               "口径不同不可互替", "已确认上线"):
         assert s in html, f"脚注缺五指标披露：{s}"
     assert "2%" in html and "0.01" in html      # 新口径阈值披露
+
+
+# ============================ v0.1.7 组头条＋主力净比＋底部统计模块守护
+
+def _band_row(**kw) -> dict:
+    """组头条/统计模块测试用记录：默认全缺，按需给值。"""
+    base = {f: None for f in ("iv_hv_ratio", "hv", "near_otm_put_iv",
+                              "near_otm_call_iv", "near_atm_iv", "chg",
+                              "name", "mainnet")}
+    base.update(kw)
+    return base
+
+
+# ---------------------------------------------------- 组头保费汇总条
+
+def test_premium_band_emits_exactly_five_white_cells(mod):
+    """组头条恰五项、一律白字（na/flat）、不上任何涨跌配色。"""
+    r = _band_row(iv_hv_ratio=1.07, hv=0.1056, near_otm_put_iv=0.14,
+                  near_otm_call_iv=0.16, near_atm_iv=0.113)
+    html = mod.premium_band(r, None)
+    assert html.count("<td") == 5
+    assert 'class="band"' in html or '<div class="band">' in html
+    for s in ("整体保费贵贱", "下跌方向保费", "上涨方向保费",
+              "下跌方向溢价率", "上涨方向溢价率"):
+        assert s in html
+    import re
+    for cls in re.findall(r'class="num ([a-z]+)"', html):
+        assert cls in ("na", "flat"), f"组头条出现涨跌配色类 {cls}"
+    for bad in DIRECTION_COLORS:
+        assert bad not in html
+
+
+def test_premium_band_reuses_main_table_cells(mod):
+    """复用主表同口径函数：读数与 cell_valuation/cell_prem_rate 逐字一致。"""
+    r = _band_row(iv_hv_ratio=1.07, hv=0.1056, near_otm_put_iv=0.14,
+                  near_otm_call_iv=0.16, near_atm_iv=0.113)
+    html = mod.premium_band(r, None)
+    assert mod.cell_valuation(1.07, None) in html
+    assert mod.cell_prem_rate(
+        mod.dir_prem_rate(0.14, 0.113, 0.1056), None) in html
+
+
+def test_premium_band_all_missing_never_fabricated(mod):
+    """全缺→五格全「—」，不得出现读数、标签或「无对照」。"""
+    html = mod.premium_band(_band_row(), _band_row())
+    assert html.count("—") == 5
+    assert "无对照" not in html
+    assert "略贵" not in html and "偏便宜" not in html
+
+
+# ---------------------------------------------------- 主力净比列
+
+@pytest.mark.parametrize("v,cls", [
+    (2.5, "px-up"),      # 净流入＝红（A股红涨语义）
+    (-3.2, "px-down"),    # 净流出＝绿
+    (0.0, "px-flat"),     # 零＝白
+])
+def test_cell_mainnet_color_semantics_and_format(mod, v, cls):
+    out = mod.cell_mainnet(v)
+    assert f'class="num {cls}"' in out
+    assert f"{v:+.2f}%" in out
+
+
+def test_cell_mainnet_missing_shows_dash_never_zero(mod):
+    """缺值必须是「—」，不得填 0（0 是真实读数，会被读成资金持平）。"""
+    for bad in (None, float("nan"), "--", ""):
+        assert mod.cell_mainnet(bad) == '<td class="num na">—</td>'
+
+
+def test_cell_mainnet_is_snapshot_no_arrow(mod):
+    """当日快照无对照概念：任何取值都不得出现箭头。"""
+    for v in (2.5, -3.2, 0.0, None):
+        assert "↑" not in mod.cell_mainnet(v)
+        assert "↓" not in mod.cell_mainnet(v)
+
+
+# ---------------------------------------------------- 底部统计模块
+
+def _write_hist(root, codes_days: dict) -> None:
+    """在假项目根下造 features_history.parquet。"""
+    import pandas as pd
+    rows = []
+    for code, days in codes_days.items():
+        for date, (ratio, chg) in days.items():
+            rows.append({"date": date, "code": code, "name": f"{code}基金",
+                         "chg": chg, "iv_hv_ratio": ratio, "hv": 0.1056,
+                         "near_otm_put_iv": 0.14, "near_otm_call_iv": 0.16,
+                         "near_atm_iv": 0.113})
+    (root / "data" / "features").mkdir(parents=True, exist_ok=True)
+    pd.DataFrame(rows).to_parquet(root / "data" / "features" / "features_history.parquet")
+
+
+_RATIO = [1.00, 1.02, 1.01, 1.05, 1.03, 1.08, 1.06, 1.10]
+_CHG = [0.1, 0.2, 0.15, 0.30, 0.25, 0.40, 0.35, 0.50]
+
+
+@pytest.fixture
+def hist_root(tmp_path, monkeypatch, mod):
+    """六个组主中的两个造 8 个交易日数据，并把模块项目根指到假根。"""
+    days_a = {f"2026120{i + 1}": (_RATIO[i], _CHG[i]) for i in range(8)}
+    days_b = {f"2026120{i + 1}": (_RATIO[i] + 0.1, _CHG[i] - 0.05)
+              for i in range(8)}
+    _write_hist(tmp_path, {"510050": days_a, "510300": days_b})
+    monkeypatch.setattr(mod, "PROJECT_ROOT", tmp_path)
+    return tmp_path
+
+
+def test_follow_stats_table_titles_and_compliance_words(mod, hist_root):
+    html = mod.follow_stats_table("20261208")
+    assert "保费变动与价格涨跌的跟随关系" in html
+    for s in ("相关不等于因果", "不构成买卖建议", "不入统计", "数据截至"):
+        assert s in html, f"统计模块缺合规/口径披露：{s}"
+    assert "同日口径" in html and "次日口径" in html
+    assert "六组主池化" in html
+
+
+def test_follow_stats_table_correlation_and_n(mod, hist_root):
+    """8 日 → 同日 7 对（≥FOLLOW_MIN_N）→ 出 r；配色仍限 na/flat。"""
+    html = mod.follow_stats_table("20261208")
+    assert "（n=7）" in html
+    assert mod.FOLLOW_MIN_N == 5
+    import re
+    for cls in re.findall(r'class="num ([a-z]+)"', html):
+        assert cls in ("na", "flat"), f"统计模块出现涨跌配色类 {cls}"
+
+
+def test_follow_stats_table_truncates_at_data_date(mod, hist_root):
+    """★防未来数据泄漏：截至 20261205 只剩 4 对 <5 ⇒ 只显「—」不出 r。"""
+    html = mod.follow_stats_table("20261205")
+    assert "（n=4）" in html
+    assert "（n=7）" not in html
+    assert "—" in html
+
+
+def test_follow_stats_table_zero_variance_gives_dash(mod, hist_root):
+    """零方差（其余四项 IV 恒定）→ 不给假读数，只显「—（n=…）」。"""
+    html = mod.follow_stats_table("20261208")
+    assert 'class="num na">—<span class="sub">（n=7）' in html
+
+
+def test_follow_stats_table_failure_discloses_instead_of_fabricating(
+        mod, monkeypatch, tmp_path):
+    """数据缺失→如实披露未能生成，不得留空区块或填占位数值。"""
+    monkeypatch.setattr(mod, "PROJECT_ROOT", tmp_path)   # 没有 parquet
+    html = mod.follow_stats_table("20261208")
+    assert "未能生成" in html
+    assert "不以估算或占位数值填充" in html
+    assert "<table" not in html
+
+
+# ------------------------------------------- sticky 前提与模块信息记录
+
+def test_extra_css_unlocks_sticky(mod):
+    """组顶锁定的前提：祖先 overflow 必须放开，否则 sticky 静默失效。"""
+    assert "overflow:visible" in mod.EXTRA_CSS
+    assert ".gtop{position:sticky" in mod.EXTRA_CSS
+
+
+def test_render_concatenates_extra_css(mod):
+    cur = _mk_frame("510050", 1, 1.07)
+    html = mod.render(cur, cur.iloc[0:0], "20261229", "20261228", {}, {}, 37)
+    assert mod.CSS + mod.EXTRA_CSS in html, "EXTRA_CSS 未随 render 拼接生效"
+
+
+def test_render_drops_band_for_fallback_group(mod):
+    """兜底组无组主 ⇒ 不出组头条（不得拿成员冒充组主算估值）。"""
+    cur = _mk_frame("512880", 0, None)
+    html = mod.render(cur, cur.iloc[0:0], "20261229", "20261228", {}, {}, 37)
+    assert '<div class="band">' not in html
+    assert html.count("<th>主力净比") == 1
+
+
+def test_module_info_records_v017(mod):
+    mi = mod.MODULE_INFO
+    assert mi["version"] == mod.SCRIPT_VERSION
+    for fn in ("premium_band", "cell_mainnet", "follow_stats_table"):
+        assert fn in mi["key_functions"], f"新函数未登记声明：{fn}"
+    feats = " ".join(mi["preserved_features"])
+    assert "主力净比" in feats and "组头" in feats
+    pits = " ".join(mi["known_pitfalls"])
+    assert "v0.1.7" in pits
+    assert "overflow" in pits
+    assert "未来数据泄漏" in pits
