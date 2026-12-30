@@ -55,7 +55,7 @@ from typing import List, Optional, Tuple
 
 import pandas as pd
 
-SCRIPT_VERSION = "0.1.7"
+SCRIPT_VERSION = "0.1.8"
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -128,7 +128,10 @@ MODULE_INFO = {
         "render", "_other_info", "_cls", "_footnote", "ratio_val_label",
         "cell_valuation", "dir_premium_ratio", "dir_prem_rate",
         "prem_state_label", "prem_change_state", "cell_prem_rate",
-        "premium_band", "cell_mainnet", "follow_stats_table",
+        "premium_band", "cell_mainnet", "_owner_metrics",
+        "_owner_tiers", "_owner_reading", "_follow_history",
+        "_follow_events", "_follow_rate", "_tier_text",
+        "group_follow_table",
     ],
     "preserved_features": [
         "只呈现风险定价痕迹，不含方向判断/买卖建议/价格预测",
@@ -161,7 +164,15 @@ MODULE_INFO = {
         "（cell_mainnet，正红负绿零白、当日快照无箭头）；卡片底部新增"
         "follow_stats_table 统计模块：六组主×五项指标 Δ保费（绝对差）与"
         "价格涨跌的同日/次日 Pearson 相关＋配对数，n<FOLLOW_MIN_N=5 显「—」，"
-        "池化行合并六组主；只读观测、相关≠因果、不构成买卖建议",
+        "池化行合并六组主；只读观测、相关≠因果、不构成买卖建议"
+        "（v0.1.7 发布记录，该底部模块已被 v0.1.8 组内表替代）",
+        "v0.1.8 组内跟随度表＝事实计数统计（非相关性）：表头＝组主五项保费"
+        "当日读数＋档位，行＝组内全部标的（含无期权成员，不受有没有期权"
+        "对应影响，价格端取标的自身涨跌幅）；事件＝组主保费发生贵贱变化"
+        "（判据复用 tri_state/prem_change_state，持平不计入），跟随＝方向"
+        "符合且趋势没有起来（变贵算看跌为登记约定）；格＝跟随天数÷变化天数"
+        "百分比＋档位分布小字；行按整体保费列降序＋前三标记；一律白字；"
+        "变化天数<5 与兜底组不出数；实测依据写入脚注；不构成因果与买卖建议",
     ],
     "known_pitfalls": [
         "严禁加入方向/看多/看空/崩溃价/安全垫/买卖/抄底等含投资建议语义的词",
@@ -208,6 +219,17 @@ MODULE_INFO = {
         "cell_valuation/cell_prem_rate，缺值与无对照语义同主表；统计模块自读"
         "全历史且必须按 data_date 截断（防未来数据泄漏），异常只如实披露不伪造，"
         "措辞只用相关性/跟随观测，禁因果检验术语与方向结论",
+        "v0.1.8(组内跟随度表): 表结构写死 6 列（表头 1+5、行内 1+5 个 td），"
+        "漏一个即整表错位；跟随率禁上涨跌色（颜色只编码比昨日贵/便宜）、"
+        "禁写高低好坏；「变贵算看跌」是登记约定，脚注必须写明不是方向判断；"
+        "贵贱变化判据必须复用主表的 tri_state（比值三项相对变化）与"
+        "prem_change_state（溢价率两项绝对差），禁止另写第三套阈值——"
+        "同一张卡上下口径不一致＝同一件事给出两种说法；排序 key 要同时"
+        "携带 code，sorted 元组比到 list 会 TypeError；无率行必须沉底"
+        "（rank 返回 -1）不得被当成最高值；历史读取只能走 _follow_history"
+        "的 data_date 截断＋缓存（漏截断＝未来数据泄漏，逐组重读＝白烧 IO）；"
+        "兜底组（无组主）不渲染该表，但历史读取失败必须如实披露不得静默"
+        "消失；两端相减的合成量噪声主导（实测），禁止在表内加「净倾斜」列",
     ],
 }
 
@@ -553,12 +575,19 @@ def render(cur, prev, date, prev_date, ov_payload, idx_names, n_days):
              '下跌・上涨方向溢价率）在每组顶部汇总条（锁定组顶），一律白字不上涨跌色；'
              '方向保费箭头按相对变化（死区同上），方向溢价率箭头按<b>绝对差</b>'
              f'（死区 {PREM_DEAD:.2f}，即1个百分点占RV）</span>')
+    L.append('<span class="k">组内跟随度表：百分比＝组主保费发生贵贱变化的当天，标的价格跟随（方向符合且趋势没有起来）的天数占比</span>')
     L.append('<span class="k">主力净比＝主力净额÷自由流通市值（官方口径）：'
              '<span class="px-up">红＝净流入</span> '
              '<span class="px-down">绿＝净流出</span>，当日快照无对照</span>')
     L.append('</div>')
 
     groups = build_groups(cur, ov_payload, idx_names)
+
+    # 组内跟随度表（v0.1.8）：全历史按本卡数据日截断，一次读取多组复用
+    try:
+        follow_hist = _follow_history(date)
+    except Exception:                           # noqa: BLE001
+        follow_hist = None
 
     for gcode, g in groups:
         owner = None if gcode == "__other__" else gcode
@@ -660,8 +689,20 @@ def render(cur, prev, date, prev_date, ov_payload, idx_names, n_days):
 
         L.append("</tbody></table></div>")
 
-    # 底部统计模块（v0.1.7）：保费日变动与价格涨跌的跟随关系观测
-    L.append(follow_stats_table(date))
+        # 组内跟随度表（v0.1.8）：紧跟本组主表之后；兜底组无组主保费序列＝无统计
+        # 对象不渲染；历史读不到＝异常，如实披露，不得静默消失被当成无异常。
+        if owner and owner in cur.index:
+            if follow_hist is None:
+                L.append("<div class='band'><div class='bt'>"
+                         "<span class='warn'>⚠ 本组跟随度表本次未能生成"
+                         "（全历史特征表读取失败），如实披露，"
+                         "不以估算或占位数值填充。</span></div></div>")
+            else:
+                sub = [c for c in rows if c in cur.index]
+                L.append(group_follow_table(
+                    follow_hist, owner, sub,
+                    {c: str(cur.loc[c].get("name") or c) for c in sub}, date))
+
     L.append(_footnote(ov_payload, groups, idx_names, n_days))
     L.append("</body></html>")
     return "\n".join(L)
@@ -816,7 +857,7 @@ EXTRA_CSS = """
 .band th{padding:4px 12px;font-size:11px}
 .band td{padding:5px 12px;border-bottom:none}
 """
-FOLLOW_MIN_N = 5   # 统计模块最小配对样本数：n<5 显示「—」不给相关系数
+FOLLOW_MIN_N = 5   # 组内跟随度表最小组主保费贵贱变化天数：不足显示「—」不给跟随率
 
 
 def premium_band(r, p):
@@ -873,132 +914,203 @@ def cell_mainnet(v):
     cls = "px-up" if f > 0 else ("px-down" if f < 0 else "px-flat")
     return f'<td class="num {cls}">{f:+.2f}%</td>'
 
+_FOLLOW_COLS = ("整体保费", "下跌保费", "上涨保费", "下跌溢价", "上涨溢价")
+# 档位词表与主表估值标签同源；前三项是比值三项、后两项是溢价率两项
+_FOLLOW_TIER_ORDER = (("偏便宜", "接近合理", "略贵"),
+                      ("偏便宜", "接近合理", "略贵"),
+                      ("偏便宜", "接近合理", "略贵"),
+                      ("负溢价", "近零", "正溢价"),
+                      ("负溢价", "近零", "正溢价"))
+_TIER_SHORT = {"偏便宜": "便宜", "接近合理": "合理", "略贵": "略贵",
+               "负溢价": "负溢价", "近零": "近零", "正溢价": "正溢价", "—": "缺"}
+_follow_history_cache = {}
 
-def follow_stats_table(data_date):
-    """底部统计模块（v0.1.7）：保费日变动与价格涨跌的跟随关系观测。
 
-    口径（只读观测，不构成买卖建议）：
-    - 样本＝六个有自身期权的组主（BROAD_INDEX），逐日配对；行业成员无自身
-      期权、无保费可测，不入统计。数据截至 data_date（含），防未来数据泄漏。
-    - Δ保费＝当日指标−前一交易日指标（绝对差，五项指标各自算）；
-      价格＝当日 chg（源列涨跌幅，%）。
-    - 同日口径：（Δ指标_T，chg_T）；次日口径：（Δ指标_T，chg_T+1），
-      T+1 为表内下一交易日，不跨缺失日硬凑。
-    - 格＝Pearson 相关系数 r（两位小数）＋配对数 n；n<FOLLOW_MIN_N → 「—」。
-      池化行＝六组主全部配对合并后再算 r。
-    - 任一端缺值的日期不配对、不反推。相关不等于因果，样本有限，只作观测
-      参考。任何异常→如实披露，不以估算或占位数值填充（不伪造）。
+def _owner_metrics(rec):
+    """组主单行 → 五项保费日度值（缺值 None）；与主表/组头条同一套口径函数。"""
+    def _num(k):
+        return _as_float(rec.get(k))
+    return [
+        _num("iv_hv_ratio"),
+        dir_premium_ratio(_num("near_otm_put_iv"), _num("hv")),
+        dir_premium_ratio(_num("near_otm_call_iv"), _num("hv")),
+        dir_prem_rate(_num("near_otm_put_iv"), _num("near_atm_iv"), _num("hv")),
+        dir_prem_rate(_num("near_otm_call_iv"), _num("near_atm_iv"), _num("hv")),
+    ]
+
+
+def _owner_tiers(rec):
+    """组主单行 → 五项保费的档位标签（贵一点还是贵了很多）；缺值「—」不反推。"""
+    v = _owner_metrics(rec)
+    return [ratio_val_label(v[0]), ratio_val_label(v[1]), ratio_val_label(v[2]),
+            prem_state_label(v[3]), prem_state_label(v[4])]
+
+
+def _owner_reading(rec):
+    """组主单行 → 五项保费读数展示文本（比值两位小数／溢价率占RV百分比一位小数）。
+
+    格式与主表、组头条逐字一致（cell_valuation 用 {:.2f}，cell_prem_rate 用
+    {:+.1%} RV），表头显示的就是上方同一张表里那个数，不再造第三种格式。
     """
-    title = "统计观测 · 保费变动与价格涨跌的跟随关系"
-    try:
-        hist = PROJECT_ROOT.joinpath(*FEATURES_REL)
-        h = pd.read_parquet(hist)
+    v = _owner_metrics(rec)
+    out = []
+    for k in range(5):
+        if v[k] is None:
+            out.append("—")
+        elif k < 3:
+            out.append(f"{v[k]:.2f}")
+        else:
+            out.append(f"{v[k]:+.1%} RV")
+    return out
+
+
+def _follow_history(data_date):
+    """全历史特征表按 data_date 截断并缓存（防未来数据泄漏；一次读取多组复用）。"""
+    key = str(data_date)
+    if key not in _follow_history_cache:
+        h = pd.read_parquet(PROJECT_ROOT.joinpath(*FEATURES_REL))
         h["date"] = h["date"].astype(str)
-        h = h[h["date"] <= str(data_date)]
         h["code"] = h["code"].astype(str)
-        codes = list(BROAD_INDEX.keys())
-        labels = ["整体保费", "下跌方向保费", "上涨方向保费",
-                  "下跌方向溢价率", "上涨方向溢价率"]
+        _follow_history_cache[key] = h[h["date"] <= key]
+    return _follow_history_cache[key]
 
-        def metrics_of(rec):
-            """单行 → 五项指标值（缺值 None，复用主表同口径函数）。"""
-            return [
-                _as_float(rec.get("iv_hv_ratio")),
-                dir_premium_ratio(rec.get("near_otm_put_iv"), rec.get("hv")),
-                dir_premium_ratio(rec.get("near_otm_call_iv"), rec.get("hv")),
-                dir_prem_rate(rec.get("near_otm_put_iv"),
-                              rec.get("near_atm_iv"), rec.get("hv")),
-                dir_prem_rate(rec.get("near_otm_call_iv"),
-                              rec.get("near_atm_iv"), rec.get("hv")),
-            ]
 
-        def pearson(pairs):
-            """（r, n）：样本不足或任一侧零方差 → r=None（不给假读数）。"""
-            n = len(pairs)
-            if n < FOLLOW_MIN_N:
-                return None, n
-            mx = sum(x for x, _ in pairs) / n
-            my = sum(y for _, y in pairs) / n
-            sx = sum((x - mx) ** 2 for x, _ in pairs)
-            sy = sum((y - my) ** 2 for _, y in pairs)
-            if sx <= 0 or sy <= 0:
-                return None, n
-            sxy = sum((x - mx) * (y - my) for x, y in pairs)
-            return sxy / (sx ** 0.5 * sy ** 0.5), n
+def _follow_events(hist, owner, code):
+    """组内事件序列（五项各一列）：[(组主贵贱变化方向, 标的当日涨跌态, 判定时档位)]。
 
-        def fmt_cell(rn):
-            """相关系数格：白字不上涨跌色（颜色只编码比昨日贵/便宜）。"""
-            r, n = rn
-            if r is None:
-                return f'<td class="num na">—<span class="sub">（n={n}）</span></td>'
-            return f'<td class="num flat">{r:+.2f}<span class="sub">（n={n}）</span></td>'
+    事件＝组主该项保费与前一交易日相比「变贵」（up）或「变便宜」（down）：比值
+    三项走 tri_state 相对变化、溢价率两项走 prem_change_state 绝对差，判据与主表
+    各列逐字一致；持平不算一次变化、不计入。价格端＝该标的自身涨跌幅（price_state），
+    故无自身期权的成员同样有事件，不受有没有期权对应影响。
+    仅相邻交易日配对（中间断日不硬凑）；任一端缺值不配对、不反推。
+    """
+    o = hist[hist["code"] == owner].sort_values("date")
+    m = hist[hist["code"] == code].sort_values("date")
+    if len(o) < 2 or len(m) < 2:
+        return [[] for _ in range(5)]
+    orecs = o.to_dict("records")
+    mrecs = m.to_dict("records")
+    oval = [_owner_metrics(r) for r in orecs]
+    otier = [_owner_tiers(r) for r in orecs]
+    oidx = {str(r.get("date")): i for i, r in enumerate(orecs)}
+    out = [[] for _ in range(5)]
+    for i in range(1, len(mrecs)):
+        d0 = str(mrecs[i - 1].get("date"))
+        d1 = str(mrecs[i].get("date"))
+        if d0 not in oidx or d1 not in oidx or oidx[d1] - oidx[d0] != 1:
+            continue
+        _pt, px = price_state(mrecs[i].get("chg"))
+        if px == "na":
+            continue
+        j0, j1 = oidx[d0], oidx[d1]
+        for k in range(5):
+            if k < 3:
+                st = tri_state(oval[j1][k], oval[j0][k])[1]
+            else:
+                st = prem_change_state(oval[j1][k], oval[j0][k])
+            if st in ("up", "down"):
+                out[k].append((st, px, otier[j1][k]))
+    return out
 
-        same_pool = [[] for _ in range(5)]
-        next_pool = [[] for _ in range(5)]
-        per_code = {}
-        for code in codes:
-            sub = h[h["code"] == code].sort_values("date")
-            if sub.empty:
-                continue
-            recs = sub.to_dict("records")
-            nm = str(recs[-1].get("name") or code)
-            ms = [metrics_of(rec) for rec in recs]
-            chgs = [_as_float(rec.get("chg")) for rec in recs]
-            cs = [[] for _ in range(5)]
-            cn = [[] for _ in range(5)]
-            for i in range(1, len(recs)):
-                for k in range(5):
-                    a, b = ms[i - 1][k], ms[i][k]
-                    if a is None or b is None:
-                        continue
-                    d = b - a
-                    if chgs[i] is not None:
-                        cs[k].append((d, chgs[i]))
-                        same_pool[k].append((d, chgs[i]))
-                    if i + 1 < len(recs) and chgs[i + 1] is not None:
-                        cn[k].append((d, chgs[i + 1]))
-                        next_pool[k].append((d, chgs[i + 1]))
-            per_code[code] = (nm, cs, cn)
 
-        def build_table(caption, which):
-            T = [f'<div class="gb" style="padding:8px 14px 0">{caption}</div>',
-                 '<table><thead><tr><th>标的（组主）</th>'
-                 + "".join(f'<th>{lbl}</th>' for lbl in labels)
-                 + '</tr></thead><tbody>']
-            for code in codes:
-                if code not in per_code:
-                    continue
-                nm, cs, cn = per_code[code]
-                pl = cs if which == "same" else cn
-                T.append(f'<tr class="member"><td><span class="nm">{nm}</span>'
-                         f'<span class="cd">{code}</span></td>')
-                for k in range(5):
-                    T.append(fmt_cell(pearson(pl[k])))
-                T.append('</tr>')
-            pool = same_pool if which == "same" else next_pool
-            T.append('<tr class="owner"><td><span class="nm">六组主池化</span></td>')
+def _follow_rate(evs):
+    """（跟随率, 跟随天数, 变化天数, 档位分布）；变化天数<门槛→跟随率 None。
+
+    跟随＝方向符合且趋势没有起来：保费变贵 → 标的下跌或持平记为跟随；保费变
+    便宜 → 标的上涨或持平记为跟随。只数方向、不量幅度，不含未来推断。
+    """
+    n = len(evs)
+    if n < FOLLOW_MIN_N:
+        return None, 0, n, {}
+    hit = 0
+    tiers = {}
+    for drc, px, tier in evs:
+        if px in (("down", "flat") if drc == "up" else ("up", "flat")):
+            hit += 1
+        tiers[tier] = tiers.get(tier, 0) + 1
+    return round(hit * 100 / n), hit, n, tiers
+
+
+def _tier_text(tiers, k):
+    """档位分布小字：按固定档序输出「略贵8·合理3·便宜1」，缺档不写。"""
+    parts = [f"{_TIER_SHORT.get(t, t)}{tiers[t]}"
+             for t in _FOLLOW_TIER_ORDER[k] if tiers.get(t)]
+    missing = sum(v for t, v in tiers.items()
+                  if t not in _FOLLOW_TIER_ORDER[k])
+    if missing:
+        parts.append(f"缺{missing}")
+    return "·".join(parts)
+
+
+def group_follow_table(hist, owner, rows, names, data_date):
+    """组内跟随度表（v0.1.8）：显示逻辑同上方标的组，表头＝组主五项保费数据。
+
+    表头＝组主五项保费当日读数＋档位；行＝组内每只标的（含无自身期权的成员）。
+    格＝跟随率（跟随天数÷组主该项保费发生贵贱变化的天数）＋档位分布小字。
+    行按「整体保费」列跟随率降序、无率者沉底，并标出该列组内前三。一律白字，
+    不上涨跌色；兜底组（无组主）不渲染，变化天数不足或异常只如实披露，
+    不以估算或占位数值填充。
+    """
+    try:
+        cells = {c: [_follow_rate(e) for e in _follow_events(hist, owner, c)]
+                 for c in rows}
+        if not any(rate is not None for cs in cells.values()
+                   for rate, _h, _n, _t in cs):
+            return ("<div class='band'><div class='bt'>本组内组主保费发生贵贱变化的"
+                    f"天数不足 {FOLLOW_MIN_N} 天，不给跟随率。</div></div>")
+
+        head = hist[hist["code"] == owner]
+        head = head[head["date"] == str(data_date)]
+        if head.empty:
+            raise ValueError("组主当日无历史行，表头保费读数无从取得")
+        hrec = head.iloc[-1].to_dict()
+        hread = _owner_reading(hrec)
+        htier = _owner_tiers(hrec)
+
+        order = sorted(((cells[c][0][0], c) for c in rows),
+                       key=lambda t: (-1 if t[0] is None else -t[0],
+                                      rows.index(t[1])))
+        top = {}
+        for rate, code in order:
+            if rate is not None and len(top) < 3:
+                top[code] = len(top) + 1
+
+        L = ["<div class='band'>",
+             "<div class='bt'>组内跟随度（白字不上涨跌色）｜"
+             f"表头＝组主 {owner} 五项保费当日读数（数据截至 {data_date}）；"
+             "格内百分比＝组主该项保费发生贵贱变化的当天，该标的价格跟随的天数占比。"
+             "贵贱变化判据与上方主表各列一致（持平不算变化）；跟随＝方向符合且趋势"
+             "没有起来（变贵当日标的下跌或持平、变便宜当日上涨或持平），"
+             "「变贵算看跌」是登记约定而非市场规律。只数方向不量幅度，"
+             "是已发生天数的事实统计，不构成因果结论与买卖建议。"
+             f"变化天数&lt;{FOLLOW_MIN_N}、任一端缺值→「—」，不反推、不伪造；"
+             "小字为变化当天的保费档位分布。</div>",
+             "<table><thead><tr><th>标的（组内）</th>"
+             + "".join(f"<th>{lbl}<br><span class='sub'>{hread[k]} {htier[k]}</span></th>"
+                       for k, lbl in enumerate(_FOLLOW_COLS))
+             + "</tr></thead><tbody>"]
+        for _r, code in order:
+            cs = cells[code]
+            mark = (f"<span class='tag'>整体保费列第{top[code]}位</span>"
+                    if code in top else "")
+            L.append(f"<tr class='member'><td><span class='nm'>"
+                     f"{names.get(code, code)}</span>"
+                     f"<span class='cd'>{code}</span>{mark}</td>")
             for k in range(5):
-                T.append(fmt_cell(pearson(pool[k])))
-            T.append('</tr></tbody></table>')
-            return "".join(T)
-
-        L = ['<div class="group">',
-             f'<div class="ghead"><div class="gt">{title}</div>'
-             f'<div class="gb">样本＝六个有自身期权的组主（行业成员无保费可测，不入统计）；'
-             f'数据截至 {data_date}（含）。Δ保费＝当日指标−前一交易日指标（绝对差）；'
-             f'价格＝当日涨跌幅（源列）。格内＝Pearson 相关系数 r（配对数 n）；'
-             f'n&lt;{FOLLOW_MIN_N} 显示「—」。相关不等于因果，样本有限，'
-             f'只作观测参考，不构成买卖建议。</div></div>',
-             build_table("同日口径：Δ保费（T日） vs 价格涨跌（T日）", "same"),
-             build_table("次日口径：Δ保费（T日） vs 价格涨跌（T+1日，下一交易日）", "next"),
-             '</div>']
+                rate, hit, n, tiers = cs[k]
+                if rate is None:
+                    L.append("<td class='num na'>—</td>")
+                else:
+                    L.append(f"<td class='num flat'>{rate}<span class='sub'>"
+                             f"%·{hit}/{n}天<br>{_tier_text(tiers, k)}</span></td>")
+            L.append("</tr>")
+        L.append("</tbody></table></div>")
         return "".join(L)
     except Exception as e:                      # noqa: BLE001
-        return ('<div class="group"><div class="ghead">'
-                f'<div class="gt">{title}</div>'
-                f'<div class="gb"><span class="warn">⚠ 本模块本次未能生成'
-                f'（{type(e).__name__}），如实披露，不以估算或占位数值填充。'
-                f'</span></div></div></div>')
+        return ("<div class='band'><div class='bt'><span class='warn'>⚠ 本组"
+                f"跟随度表本次未能生成（{type(e).__name__}），如实披露，"
+                "不以估算或占位数值填充。</span></div></div>")
+
 
 def _other_info(r, p, has_opt):
     """其它信息按价值依次后排（折叠，不铺开）。指标名一律中文。
@@ -1201,16 +1313,32 @@ def _footnote(ov_payload, groups, idx_names, n_days):
              "直接取特征表源列（官方口径），单位为%；正＝净流入（红）、"
              "负＝净流出（绿）、零＝白，沿用 A股红涨绿跌配色；当日快照、"
              "无对照日概念故不上箭头，缺值显示「—」。<br>")
-    L.append("<b>底部统计模块口径（v0.1.7 新增）</b><br>")
-    L.append("统计对象＝六个有自身期权的组主（行业成员无自身期权、无保费可测，"
-             "不入统计）；数据截至本卡数据日（含）。Δ保费＝当日指标−前一交易日"
-             "指标（<b>绝对差</b>，五项指标各自计算）；价格＝当日涨跌幅（源列）。"
-             "同日口径配对（Δ保费_T，价格_T），次日口径配对（Δ保费_T，价格_T+1，"
-             "T+1 为表内下一交易日）。格内为 Pearson 相关系数 r（两位小数）与"
-             f"配对数 n；n&lt;{FOLLOW_MIN_N} 显示「—」；池化行＝六组主配对合并。"
-             "任一端缺值的日期不配对、不反推。<b>相关不等于因果</b>，样本有限，"
-             "读数只作观测参考，<b>不构成买卖建议</b>；模块异常时如实披露，"
-             "不以占位数值填充。<br>")
+    L.append("<b>组内跟随度表口径（v0.1.8，替代 v0.1.7 底部统计模块）</b><br>")
+    L.append("显示逻辑与上方标的组一致：<b>表头＝组主五项保费当日读数＋档位</b>"
+             "（组内唯一保费来源），<b>行＝组内每只标的</b>（含无自身期权的行业成员）。"
+             "事件＝组主该项保费与前一交易日相比<b>变贵</b>或<b>变便宜</b>；"
+             "判据<b>与主表各列逐字一致</b>（整体／下跌／上涨保费走相对变化"
+             "±DEAD_ZONE＝1%，下跌／上涨溢价率走绝对差±PREM_DEAD＝1个百分点），"
+             "<b>持平不算一次变化、不计入</b>。档位（偏便宜／接近合理／略贵；"
+             "负溢价／近零／正溢价）表达「贵一点还是贵了很多」，进格内小字分布。"
+             "同日口径（变化当日看标的价格），仅相邻交易日配对。<br>")
+    L.append("<b>跟随的判定</b>：方向符合且<b>趋势没有起来</b>即记一次跟随——"
+             "保费变贵当日标的下跌或持平；保费变便宜当日标的上涨或持平。"
+             "<b>「变贵算看跌」是登记约定</b>（把愿花更多钱买保护登记为避险"
+             "情绪抬升），不代表市场必然下跌，也不是方向判断。格内百分比＝"
+             "跟随天数÷变化天数，<b>只数方向、不量幅度</b>；小字分数「跟随/变化"
+             f"天数」为分母，变化天数&lt;{FOLLOW_MIN_N} 或任一端缺值→「—」，"
+             "不反推、不伪造。<b>这是已发生天数的事实统计，不构成因果结论，"
+             "不构成买卖建议</b>；表内异常只如实披露。<br>")
+    L.append("<b>为什么五项分列而不合并（v0.1.8 实测依据）</b><br>")
+    L.append("把下跌／上涨两端相减当单一「净倾斜」用会失真：实测 46 只可算标的中"
+             " 59% 的五项读数方向不完全一致，且日变动层面认沽保费与认购保费"
+             "<b>同涨同跌</b>（六组主两端日变动相关 r＝+0.34~+0.79，n=30），"
+             "两端共享「波动率水位」这一共同因子，此消彼长体现在<b>水平值的"
+             "相对高低</b>而非日变动；两端相减的合成量以噪声为主（实测同组两"
+             "标的倾斜读数 −87 对总体 −51、−27 对总体 −72，量级与方向均不可靠），"
+             "故本表<b>不作两端相减</b>，五项分列照常呈现，读总体时以"
+             "「整体保费」列为锚、其余四项为分项参考。<br>")
     L.append("死区阈值（押注 "
              f"{DEAD_ZONE:.0%}、份额 {SHARE_DEAD:.1%}）、颜色语义、"
              f"归组门槛（{MIN_COV:.0%}）、价值排序<b>沿用原型原值，已确认为本卡既定口径</b>；"

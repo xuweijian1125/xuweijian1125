@@ -2,8 +2,17 @@
 
 对比 baseline 快照 vs 新版本副本：
 1. 语法编译
-2. 函数清单（删除 = 错误，新增 = 警告）
+2. 函数清单（只比**顶层函数**：未声明删除 = 错误，声明内删除与新增 = 警告）
 3. MODULE_INFO 完整性（只检查「文件有改动」的脚本）
+
+★函数清单的两条口径修正（2026-12-30，v0.3.53 批次）：
+  ① 两侧都只提顶层函数。此前用 ast.walk 连嵌套函数一起比，宿主函数改名或
+     删除时，其嵌套函数会被整排报成假删除；上批预检把 follow_stats_table 的
+     四个嵌套函数单列成「新增」即同一缺陷的表现。
+  ② 删除判定读 apply_staging 落在版本目录的 .applied_operations.json：
+     声明里写明的 delete_function 降为警告，未声明的消失才是错误。
+     此前预检拿不到任何声明信息，对发布链自己提供的删除操作也一律判错，
+     两条规则互相矛盾，历史上只能靠保留死代码绕开（CHANGELOG 4029 行）。
 
 产物：工作区/07_预检报告.md
 返回码：0 通过，1 有警告可继续，2 有错误需修复
@@ -62,11 +71,39 @@ def _find_target_version() -> str:
 
 
 def _analyze_functions(path: Path) -> set[str]:
+    """提取**顶层**函数名。
+
+    刻意用 tree.body 而非 ast.walk：嵌套函数随宿主一起生灭，把它们当成独立
+    条目比对，宿主一删就整排假删除、宿主一改名就整排假新增（ast.walk 越界
+    在本项目已第三次造成误报）。基线侧同样按顶层口径取，两侧对称才可比。
+    """
     try:
         tree = ast.parse(path.read_text(encoding="utf-8"))
     except SyntaxError:
         return set()
-    return {n.name for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)}
+    return {n.name for n in tree.body if isinstance(n, ast.FunctionDef)}
+
+
+def _declared_deletions(target_dir: Path) -> dict[str, set[str]]:
+    """读 apply_staging 留下的 .applied_operations.json，取声明内的删除名单。
+
+    文件缺失（本改动上线前的旧待发布版本）返回空 ⇒ 退回「一切删除都是错误」
+    的旧行为，不会因此放宽任何一次实际发布。
+    """
+    p = target_dir / ".applied_operations.json"
+    if not p.exists():
+        return {}
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    out: dict[str, set[str]] = {}
+    for script_name, ops in (data or {}).items():
+        out[script_name] = {
+            o.get("name", "") for o in ops or []
+            if o.get("op") == "delete_function" and o.get("name")
+        }
+    return out
 
 
 def _load_module_info(script_path: Path) -> dict:
@@ -149,31 +186,43 @@ def main() -> int:
     func_removed = 0
     func_added = 0
     lines.append("## 函数清单\n")
+    declared_del = _declared_deletions(target_dir)
+    base_code_dir = RELEASES_DIR / baseline["version"] / "code"
     for script_name, base_info in baseline["scripts"].items():
         target_script = code_dir / script_name
         if not target_script.exists():
             errors.append(f"{script_name}: 脚本消失")
             lines.append(f"- ❌ `{script_name}`: 脚本消失")
             continue
-        base_funcs = {f["name"] for f in base_info["functions"]}
+        # ★基线侧也从基线版本副本的源码重新按顶层口径提取，不用快照 JSON 的
+        #   函数列表——那份是 capture_baseline 用 ast.walk 生成的、含嵌套函数，
+        #   与目标侧的顶层集合不可比，直接相减会把全部嵌套函数报成假删除。
+        base_script = base_code_dir / script_name
+        if base_script.exists():
+            base_funcs = _analyze_functions(base_script)
+        else:
+            base_funcs = {f["name"] for f in base_info["functions"]}
         tgt_funcs = _analyze_functions(target_script)
         removed = base_funcs - tgt_funcs
         added = tgt_funcs - base_funcs
-        if removed:
-            for fn in sorted(removed):
-                errors.append(f"{script_name}: 删除函数 `{fn}`")
-                lines.append(f"- ❌ `{script_name}`: 删除函数 `{fn}`")
+        declared = declared_del.get(script_name, set())
+        for fn in sorted(removed):
+            if fn in declared:
+                warnings.append(f"{script_name}: 删除函数 `{fn}`（声明内）")
+                lines.append(f"- ⚠️ `{script_name}`: 删除函数 `{fn}`（声明内）")
+            else:
+                errors.append(f"{script_name}: 删除函数 `{fn}`（未在声明中）")
+                lines.append(f"- ❌ `{script_name}`: 删除函数 `{fn}`（未在声明中）")
                 func_removed += 1
         if added:
             for fn in sorted(added):
                 warnings.append(f"{script_name}: 新增函数 `{fn}`")
                 lines.append(f"- ⚠️ `{script_name}`: 新增函数 `{fn}`")
                 func_added += 1
-    lines.append(f"\n- 删除 {func_removed} 个，新增 {func_added} 个\n")
+    lines.append(f"\n- 未声明删除 {func_removed} 个，新增 {func_added} 个\n")
 
     # 3. MODULE_INFO 完整性（只检查有改动的文件）
     lines.append("## MODULE_INFO\n")
-    base_dir = RELEASES_DIR / baseline["version"] / "code"
     for script_name in baseline["scripts"]:
         target_script = code_dir / script_name
         if not target_script.exists():
@@ -185,7 +234,7 @@ def main() -> int:
             lines.append(f"- 跳过 `{script_name}`: 该脚本无 MODULE_INFO（工具脚本）")
             continue
 
-        base_script = base_dir / script_name
+        base_script = base_code_dir / script_name
         if base_script.exists() and base_script.read_bytes() == target_script.read_bytes():
             lines.append(f"- 跳过 `{script_name}`: 文件未改动")
             continue

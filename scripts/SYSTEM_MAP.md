@@ -70,6 +70,10 @@
 - 数字脚本不能用普通 `import 00_validate`，测试统一用 `conftest.load_script` + importlib。
 
 #### 一期已知坑追加
+- [2026-12-30][发布链] ★改动声明里**不要**写 `SCRIPT_VERSION`：`auto_version.sync_changed_scripts` 对任何有内容改动的业务脚本必然 `+1`，而 `MODULE_INFO.version` 写成 `"version": SCRIPT_VERSION` 引用形式时它读不到旧值、判不出「已手动递增」⇒ 声明改 0.1.8 会被推成 0.1.9。留旧值让发布链自动递增才是正确用法；写错要作废整个待发布副本目录重生成。
+- [2026-12-30][发布链] 预检与发布链曾互相矛盾：`delete_function` 是 `apply_staging` 自身提供的合法操作，预检却对基线中任何函数消失一律判错（且用 `ast.walk` 把宿主函数的嵌套函数也整排报成删除/新增）。⇒ 比对函数清单两侧必须同口径（只提顶层 `tree.body`），且基线侧从基线版本副本源码重新提取、不能用含嵌套函数的快照 JSON；预检靠版本副本里的 `.applied_operations.json` 区分「声明内删除＝警告」与「未声明消失＝错误」。
+- [2026-12-30][tests] 被测模块若有**模块级缓存**（如 06c 的 `_follow_history_cache`），换 `PROJECT_ROOT` 的用例必须 `monkeypatch.setattr(mod, "_follow_history_cache", {})`；否则上一个用例的缓存会被下一个用例读到，形成跨用例假通过。
+- [2026-12-30][06c] 卡片内统计「跟随/相关」类指标，判据必须复用主表同一套阈值函数（`tri_state`／`prem_change_state`／`price_state`），禁另写第三套阈值——同一张卡上下口径不一致＝同一件事给出两种说法。
 - [2026-12-30][06c] `position:sticky` 会被祖先元素 `.group{overflow:hidden}` 静默废掉；sticky 容器任一祖先的 overflow 非 visible 即失效，必须用 `EXTRA_CSS` 覆盖成 `overflow:visible` 才生效（不报错，只是不吸附，极易漏检）。
 - [2026-12-30][发布链] `update_constant` 只支持单行赋值，多行常量（如整段 CSS）改不动；新增样式须经新函数块落位的 `EXTRA_CSS` 常量＋`render` 内 `{CSS}{EXTRA_CSS}` 拼接生效，别指望改常量能带出新样式。
 - [2026-12-30][06c] 卡片内自读全历史 parquet 做统计（相关/n）时，必须先按 `data_date` 截断（`h[h["date"] <= str(data_date)]`）；漏截断＝用未来数据算今日指标＝数据泄漏，且不会报错只会让数字变好看。
@@ -432,7 +436,7 @@
 <!-- AUTO_START：以下由 update_map.py 自动生成，勿手动修改 -->
 
 
-_自动生成时间：2026-12-30 12:37:45_
+_自动生成时间：2026-12-30 14:03:05_
 
 ### 模块清单
 
@@ -448,7 +452,7 @@ _自动生成时间：2026-12-30 12:37:45_
 | 05b_structure_validation.py | 0.1.13 | data/features/features_history.parquet, data/indicators/indicators_{date}.parquet（可选） | data/validation/structure_{date}.parquet, data/validation/structure_events_history.parquet, data/validation/structure_report_{date}.xlsx, data/validation/structure_summary_{date}.md |
 | 06_report.py | 0.6.21 | data/features/features_pct_{date}.parquet, data/features/features_today_{date}.parquet | 日报/期权观测系统/归档/daily_report_{date}.md（完整版归档，按日留存）, 日报/期权观测系统/最新/最新日报.md（完整版，每次覆盖，有日期守卫） |
 | 06b_b2b_report.py | 0.4.14 | data/features/features_pct_{date}.parquet, data/features/features_today_{date}.parquet, data/validation/structure_{date}.parquet（经 06_report._load_structure_map） | 日报/期权观测系统/归档/b2b_report_{date}.md（B2B 版归档，按日留存）, 日报/期权观测系统/最新/最新B2B日报.md（B2B 版，每次覆盖，有日期守卫）；条件产物（依赖本机 Word/Pillow，缺库只提醒不阻断）：日报/期权观测系统/归档/b2b_report_{date}.pdf（需本机 Word，缺则跳过）, 日报/期权观测系统/归档/b2b_report_{date}.png（微信长图，需 Pillow）, 日报/期权观测系统/归档/盘友圈文章_{date}.md, 日报/期权观测系统/归档/异动榜卡片_{date}.png（需 Pillow）, 日报/期权观测系统/最新/最新B2B日报.pdf（Word 在场时复制）, 日报/期权观测系统/最新/最新B2B日报.png（Pillow 在场时复制）, 日报/期权观测系统/最新/最新盘友圈文章稿.md, 日报/期权观测系统/最新/最新异动榜卡片.png（Pillow 在场时复制） |
-| 06c_betting_card.py | 0.1.7 | data/features/features_history.parquet（03 产出，标的级日度）, data/index_weights/宽基行业重叠_实测.json（实测成分股重叠覆盖率）, data/index_weights/industry/_fetch_meta.json（行业指数权威中文名） | 日报/期权观测系统/最新/期权押注解读卡_{date}.html（阅读件，每次覆盖）, 日报/期权观测系统/归档/期权押注解读卡_{date}.html（按日留存）, data/card_status.json（运行状态账本：ok/skipped/failed + 字节数 + 落盘目标 + 时间戳） |
+| 06c_betting_card.py | 0.1.8 | data/features/features_history.parquet（03 产出，标的级日度）, data/index_weights/宽基行业重叠_实测.json（实测成分股重叠覆盖率）, data/index_weights/industry/_fetch_meta.json（行业指数权威中文名） | 日报/期权观测系统/最新/期权押注解读卡_{date}.html（阅读件，每次覆盖）, 日报/期权观测系统/归档/期权押注解读卡_{date}.html（按日留存）, data/card_status.json（运行状态账本：ok/skipped/failed + 字节数 + 落盘目标 + 时间戳） |
 | 06r_interpret_report.py | 0.6.2 | data/features/features_pct_{date}.parquet, data/validation/structure_{date}.parquet（经 06._load_structure_map）, data/features/long_history_pct_current.parquet（04b 产出，缺失则观测节降级跳过）, data/features/pcr_long_history_current.parquet（04c 产出，缺失则观测节降级跳过）, data/features/pcr_long_history_state.json（04c 记账，跨源偏差/截断等披露字段来源） | 日报/期权观测系统/归档/interpret_{date}.md（内部归档，按日留存）, 日报/期权观测系统/最新/最新解读报告.md（每次覆盖） |
 | 07_scorecard.py | 0.1.16 | data/features/features_history.parquet | data/scorecard/scorecard_{date}.xlsx, data/scorecard/scorecard_summary_{date}.md |
 
@@ -509,7 +513,8 @@ _自动生成时间：2026-12-30 12:37:45_
 - [ ] v0.1.4 折叠区估值展示：已实现波动率（年化）源列直显、认沽/认购溢价（虚值−平值，pp）、IV/RV 三档估值标签（RATIO_DEAD=0.02 含边界）、平值IV与比值日变化箭头（折叠区白字纪律不变）
 - [ ] v0.1.5 主表「保费贵贱」列：IV/RV 比值＋日变化箭头＋三档估值标签，仅有自身期权的组主评估、一律白字；折叠区去除重复比值项，hv/溢价/平值IV 读数仍留折叠区
 - [ ] v0.1.6 五指标估值列：「保费贵贱」改名「整体保费贵贱」并移至全表首列（口径不变＝平值IV÷RV）；新增下跌/上涨方向保费（虚值IV÷RV，复用cell_valuation 三档标签与相对变化1%死区）与下跌/上涨方向溢价率（(虚值−平值)÷RV，占RV百分比一位小数、状态三档±PREM_LABEL_DEAD=0.02含边界、日变化用绝对差死区PREM_DEAD=0.01）；五列一律白字、仅有自身期权的组主评估、缺值「—」不反推、前日缺「无对照」；主表共11列
-- [ ] v0.1.7 排版改版＋统计模块：五项估值从主表列移入每组组头汇总条（premium_band，sticky 锁定组顶；__other__ 兜底组无组主不出条）；主表 7 列新序：标的→现货现价（价格涨跌）→份额变化→主力净比→下跌恐慌押注→上涨押注→其它信息；主力净比＝mainnet 源列直显（cell_mainnet，正红负绿零白、当日快照无箭头）；卡片底部新增follow_stats_table 统计模块：六组主×五项指标 Δ保费（绝对差）与价格涨跌的同日/次日 Pearson 相关＋配对数，n<FOLLOW_MIN_N=5 显「—」，池化行合并六组主；只读观测、相关≠因果、不构成买卖建议
+- [ ] v0.1.7 排版改版＋统计模块：五项估值从主表列移入每组组头汇总条（premium_band，sticky 锁定组顶；__other__ 兜底组无组主不出条）；主表 7 列新序：标的→现货现价（价格涨跌）→份额变化→主力净比→下跌恐慌押注→上涨押注→其它信息；主力净比＝mainnet 源列直显（cell_mainnet，正红负绿零白、当日快照无箭头）；卡片底部新增follow_stats_table 统计模块：六组主×五项指标 Δ保费（绝对差）与价格涨跌的同日/次日 Pearson 相关＋配对数，n<FOLLOW_MIN_N=5 显「—」，池化行合并六组主；只读观测、相关≠因果、不构成买卖建议（v0.1.7 发布记录，该底部模块已被 v0.1.8 组内表替代）
+- [ ] v0.1.8 组内跟随度表＝事实计数统计（非相关性）：表头＝组主五项保费当日读数＋档位，行＝组内全部标的（含无期权成员，不受有没有期权对应影响，价格端取标的自身涨跌幅）；事件＝组主保费发生贵贱变化（判据复用 tri_state/prem_change_state，持平不计入），跟随＝方向符合且趋势没有起来（变贵算看跌为登记约定）；格＝跟随天数÷变化天数百分比＋档位分布小字；行按整体保费列降序＋前三标记；一律白字；变化天数<5 与兜底组不出数；实测依据写入脚注；不构成因果与买卖建议
 
 **06r_interpret_report.py**
 - [ ] 判定逻辑全部复用规则层，本脚本零复制判定代码
@@ -530,7 +535,7 @@ _自动生成时间：2026-12-30 12:37:45_
 - **05b_structure_validation.py**：compute_structure_labels, define_events, compute_lead_time, stratified_event_study, conditional_hit_rate, baseline_compare, _share_signal_shared
 - **06_report.py**：build_a_section, build_b_section, run, _get_direction_tag, interpret_row, _persist_text, _wall_gloss, _capital_divergence_note, _collect_signals_for, _signal_line, _proxy_mech_for, _fmt_direction, _fmt_wall_dist, _fmt_own_label, _minor_proxy_notes, _fmt_shape_line, _rebalance_note, _data_dictionary, _dict_lookup, weather_commentary(已废弃,不再调用)
 - **06b_b2b_report.py**：run, build_b2b_report, _load_today, _build_a_section, _build_b_section, _build_quality_section, _fmt_iv, _fmt_skew, _fmt_pcr, _fmt_gex, _fmt_ratio, _wall_state_cn, _margin_cell, _sample_cell, _write_latest_with_guard, _read_latest_report_date, _shape_line
-- **06c_betting_card.py**：run, _write_card_status, _resolve_overlap_json, load_pair, load_overlap, load_index_names, idx_label, _as_float, tri_state, price_state, build_groups, cell_bet, cell_px, render, _other_info, _cls, _footnote, ratio_val_label, cell_valuation, dir_premium_ratio, dir_prem_rate, prem_state_label, prem_change_state, cell_prem_rate, premium_band, cell_mainnet, follow_stats_table
+- **06c_betting_card.py**：run, _write_card_status, _resolve_overlap_json, load_pair, load_overlap, load_index_names, idx_label, _as_float, tri_state, price_state, build_groups, cell_bet, cell_px, render, _other_info, _cls, _footnote, ratio_val_label, cell_valuation, dir_premium_ratio, dir_prem_rate, prem_state_label, prem_change_state, cell_prem_rate, premium_band, cell_mainnet, _owner_metrics, _owner_tiers, _owner_reading, _follow_history, _follow_events, _follow_rate, _tier_text, group_follow_table
 - **06r_interpret_report.py**：run, build_verdict_block, build_stock_section, build_appendix, _verdict_a, build_long_history_section, build_long_history_pcr_section
 - **07_scorecard.py**：prepare, score_direction, score_wall, score_gex, score_momentum, score_share, score_margin, score_box_amp, score_box_life, summarize
 
@@ -749,6 +754,7 @@ _自动生成时间：2026-12-30 12:37:45_
 - v0.1.5(主表列): 主表加列必须同步 thead 与行内两分支（有/无自身期权各出一个 td），漏一个即整表列错位；cell_valuation 是 tri_state 的又一消费者，新增状态须同步它（ARROW 下标取值，漏即 KeyError 而 fail-soft 静默丢卡）
 - v0.1.6(五指标估值列): 主表11列，加列/移列必须同步 thead 与行内两分支（有/无自身期权各出五个 td），漏一个即整表列错位；溢价率可正可负可过零，日变化必须用绝对差（prem_change_state），禁套相对变化（分母过零爆炸/变号），也禁套 0.98/1.02 贵贱标签；整体保费分子是平值IV、方向保费分子是虚值IV，脚注必须披露口径差异不可互替；prem_change_state 沿用五态词汇复用 ARROW，新增状态须同步全部消费者（漏即 KeyError 而 fail-soft 静默丢卡）
 - v0.1.7(组头条＋统计): CSS .group 的 overflow:hidden 会废掉 sticky，EXTRA_CSS 必须覆盖为 visible（CSS 是多行常量，update_constant 只支持单行赋值，故新样式走 EXTRA_CSS 常量随新函数块落位＋render 拼接）；主表 7 列，移列/删列必须同步 thead 与行内各分支出齐 td；组头条复用 cell_valuation/cell_prem_rate，缺值与无对照语义同主表；统计模块自读全历史且必须按 data_date 截断（防未来数据泄漏），异常只如实披露不伪造，措辞只用相关性/跟随观测，禁因果检验术语与方向结论
+- v0.1.8(组内跟随度表): 表结构写死 6 列（表头 1+5、行内 1+5 个 td），漏一个即整表错位；跟随率禁上涨跌色（颜色只编码比昨日贵/便宜）、禁写高低好坏；「变贵算看跌」是登记约定，脚注必须写明不是方向判断；贵贱变化判据必须复用主表的 tri_state（比值三项相对变化）与prem_change_state（溢价率两项绝对差），禁止另写第三套阈值——同一张卡上下口径不一致＝同一件事给出两种说法；排序 key 要同时携带 code，sorted 元组比到 list 会 TypeError；无率行必须沉底（rank 返回 -1）不得被当成最高值；历史读取只能走 _follow_history的 data_date 截断＋缓存（漏截断＝未来数据泄漏，逐组重读＝白烧 IO）；兜底组（无组主）不渲染该表，但历史读取失败必须如实披露不得静默消失；两端相减的合成量噪声主导（实测），禁止在表内加「净倾斜」列
 
 **06r_interpret_report.py**
 - 本报告含判断性结论（看多/风险计数、机制判定），**禁止对外发布**

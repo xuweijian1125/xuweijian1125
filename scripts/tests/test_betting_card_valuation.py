@@ -26,6 +26,7 @@ v0.1.6 五指标估值列（11 列）：「保费贵贱」改名「整体保费�
 from __future__ import annotations
 
 import ast
+import re
 
 import pandas as pd
 import pytest
@@ -168,13 +169,16 @@ def test_render_adds_valuation_column_without_misalignment(mod):
     assert html.count("<th>整体保费贵贱") == 1   # 估值项只在组头条出现一次
     # 夹具会形成两个分组（组主组＋兜底组）⇒ 主表表头随分组各出一个。
     assert html.count("<th>主力净比") == 2
-    bodies = [b.split("</tbody>")[0] for b in html.split("<tbody>")[1:]]
-    # bodies[0]＝组头条（兜底组无组主不出条），[1][2]＝两个分组的主表；
-    # 底部统计模块另有表格，不纳入本用例的列数对账。
-    band = bodies[0]
+    # ★按表头单元格筛表：v0.1.8 每组主表之后还有一张组内跟随度表（6 列 table），
+    #   按位置取 tbody 会把它的行混进主表对账；组头条的说明文字在 <table> 之前，
+    #   也不能用 split 后的块内文字识别，只能认表头。
+    tables = html.split("<table>")[1:]
+    band = [t for t in tables if "<th>整体保费贵贱" in t][0]
     assert band.count("<td") == 5, "组头条不是五项"
     assert "1.07" in band and "略贵" in band     # 组主估值读数已移到组头条
-    main_rows = [seg for body in bodies[1:3] for seg in body.split("<tr")[1:]]
+    assert [t for t in tables if "<th>标的（组内）" in t], "缺组内跟随度表"
+    main_rows = [seg for t in tables if "<th>主力净比" in t
+                 for seg in t.split("<tbody>")[1].split("<tr")[1:]]
     assert main_rows, "主表没有数据行"
     for seg in main_rows:
         assert seg.count("<td") == 7, "主表行内 td 数与表头不齐"
@@ -585,57 +589,220 @@ _CHG = [0.1, 0.2, 0.15, 0.30, 0.25, 0.40, 0.35, 0.50]
 
 
 @pytest.fixture
-def hist_root(tmp_path, monkeypatch, mod):
-    """六个组主中的两个造 8 个交易日数据，并把模块项目根指到假根。"""
-    days_a = {f"2026120{i + 1}": (_RATIO[i], _CHG[i]) for i in range(8)}
-    days_b = {f"2026120{i + 1}": (_RATIO[i] + 0.1, _CHG[i] - 0.05)
-              for i in range(8)}
-    _write_hist(tmp_path, {"510050": days_a, "510300": days_b})
+def follow_root(tmp_path, monkeypatch, mod):
+    """组主 510050 ＋无自身期权成员 512880 各造 8 个交易日，项目根指向假根。
+
+    成员行的价格端取它**自身**涨跌幅，故无期权的成员同样有事件——这正是用户要求
+    的「不受有没有期权对应影响」。★换项目根必须清空模块级历史缓存，否则会读到
+    上一个用例项目根的历史，形成假通过或假失败。
+    """
+    days = {f"2026120{i + 1}": (_RATIO[i], _CHG[i]) for i in range(8)}
+    _write_hist(tmp_path, {"510050": days, "512880": days})
     monkeypatch.setattr(mod, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(mod, "_follow_history_cache", {})
     return tmp_path
 
 
-def test_follow_stats_table_titles_and_compliance_words(mod, hist_root):
-    html = mod.follow_stats_table("20261208")
-    assert "保费变动与价格涨跌的跟随关系" in html
-    for s in ("相关不等于因果", "不构成买卖建议", "不入统计", "数据截至"):
-        assert s in html, f"统计模块缺合规/口径披露：{s}"
-    assert "同日口径" in html and "次日口径" in html
-    assert "六组主池化" in html
+def _gft(mod, data_date, owner="510050", codes=("510050", "512880")):
+    """按 v0.1.8 真实调用路径渲染一张组内跟随度表。"""
+    names = {"510050": "上证50ETF华夏", "512880": "证券ETF"}
+    return mod.group_follow_table(mod._follow_history(data_date), owner,
+                                  list(codes), names, data_date)
 
 
-def test_follow_stats_table_correlation_and_n(mod, hist_root):
-    """8 日 → 同日 7 对（≥FOLLOW_MIN_N）→ 出 r；配色仍限 na/flat。"""
-    html = mod.follow_stats_table("20261208")
-    assert "（n=7）" in html
+def _mk_hist(tmp_path, monkeypatch, mod, codes_days):
+    _write_hist(tmp_path, codes_days)
+    monkeypatch.setattr(mod, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(mod, "_follow_history_cache", {})
+    return tmp_path
+
+
+def test_follow_events_only_counts_real_changes(tmp_path, monkeypatch, mod):
+    """事件＝组主保费「变贵／变便宜」；持平（死区内）不算一次变化、不计入。"""
+    _mk_hist(tmp_path, monkeypatch, mod,
+             {"510050": {f"2026120{i + 1}": (1.00 + 0.001 * i, 0.10)
+                         for i in range(8)},            # 日变化 0.1% < 1% 死区
+              "512880": {f"2026120{i + 1}": (1.0, 0.10) for i in range(8)}})
+    evs = mod._follow_events(mod._follow_history("20261208"), "510050", "512880")
+    assert all(len(e) == 0 for e in evs), "死区内抖动被当成了贵贱变化"
+    html = _gft(mod, "20261208")
+    assert "不足" in html and "<table" not in html, "无变化事件仍硬出表格＝伪读数"
+
+
+def test_follow_rate_direction_semantics(tmp_path, monkeypatch, mod):
+    """★跟随定义：保费变贵当日标的下跌或持平＝跟随；上涨＝未跟随。"""
+    up_prem = {f"2026120{i + 1}": (0.90 + 0.02 * i, 0.10) for i in range(8)}
+    follow = {f"2026120{i + 1}": (1.0, -0.30) for i in range(8)}     # 全跌→全跟随
+    against = {f"2026120{i + 1}": (1.0, 0.30) for i in range(8)}    # 全涨→零跟随
+    _mk_hist(tmp_path, monkeypatch, mod,
+             {"510050": up_prem, "512880": follow, "510300": against})
+    hist = mod._follow_history("20261208")
+    yes = mod._follow_rate(mod._follow_events(hist, "510050", "512880")[0])
+    no = mod._follow_rate(mod._follow_events(hist, "510050", "510300")[0])
+    assert yes[0] == 100 and yes[1] == yes[2] >= 5, yes
+    assert no[0] == 0 and no[1] == 0 and no[2] >= 5, no
+
+
+def test_follow_rate_flat_counts_as_no_trend_rising(tmp_path, monkeypatch, mod):
+    """「趋势没有起来」＝持平也算跟随；变便宜当日上涨同样算跟随。"""
+    down_prem = {f"2026120{i + 1}": (1.20 - 0.02 * i, 0.10) for i in range(8)}
+    flat = {f"2026120{i + 1}": (1.0, 0.0) for i in range(8)}
+    up = {f"2026120{i + 1}": (1.0, 0.20) for i in range(8)}
+    _mk_hist(tmp_path, monkeypatch, mod,
+             {"510050": down_prem, "512880": flat, "510300": up})
+    hist = mod._follow_history("20261208")
+    assert mod._follow_rate(mod._follow_events(hist, "510050", "512880")[0])[0] == 100
+    assert mod._follow_rate(mod._follow_events(hist, "510050", "510300")[0])[0] == 100
+
+
+def test_group_follow_table_member_without_option(mod, follow_root):
+    """★核心需求：无自身期权的成员照样入表出数（保费端组主、价格端自身涨跌）。"""
+    html = _gft(mod, "20261208")
+    assert "证券ETF" in html and "512880" in html
+    assert "%·" in html, "格内未给出跟随率与分数"
+    rows = [seg for seg in html.split("<tbody>")[1].split("<tr")[1:] if seg.strip()]
+    assert len(rows) == 2, "组内每只标的都要成行"
+    for seg in rows:
+        assert seg.count("<td") == 6, f"行内 td 数与表头不齐：{seg[:80]}"
+
+
+def test_group_follow_table_header_is_owner_premium_reading(mod, follow_root):
+    """表头＝组主五项保费当日读数＋档位，格式与主表／组头条一致。"""
+    html = _gft(mod, "20261208")
+    head = html.split("<thead>")[1]
+    assert "<th>标的（组内）</th>" in head
+    assert html.count("<th>") == 6, "表头须恰为「标的＋五项保费」共 6 列"
+    assert "1.10" in head, "表头未显示组主整体保费当日读数"
+    assert "略贵" in head, "表头未显示档位（贵一点还是贵了很多）"
+    assert "数据截至 20261208" in html
+
+
+def test_group_follow_table_compliance_words(mod, follow_root):
+    """合规与口径披露不得缺；「变贵算看跌」必须标为登记约定而非方向判断。"""
+    html = _gft(mod, "20261208")
+    for s in ("不构成因果结论与买卖建议", "登记约定", "持平不算变化", "事实统计",
+              "不反推、不伪造"):
+        assert s in html, f"跟随度表缺口径/合规披露：{s}"
+
+
+def test_group_follow_table_tier_breakdown(mod, tmp_path, monkeypatch):
+    """格内小字档位分布：按固定档序输出变化当天的档位计数，能区分贵一点/贵很多。"""
+    owner = {f"2026120{i + 1}": (0.92 + 0.03 * i, 0.10) for i in range(8)}
+    member = {f"2026120{i + 1}": (1.0, -0.10) for i in range(8)}
+    _mk_hist(tmp_path, monkeypatch, mod, {"510050": owner, "512880": member})
+    html = _gft(mod, "20261208")
+    cells = re.findall(r"<td class='num flat'>(.*?)</td>", html)
+    assert cells, html[:200]
+    assert re.search(r"便宜\d+·合理\d+·略贵\d+", cells[0]), cells[0]
+
+
+def test_group_follow_table_sorted_and_marks_top3(mod, tmp_path, monkeypatch):
+    """行按「整体保费」列跟随率降序、无率者沉底，并标出前三位。"""
+    owner = {f"2026120{i + 1}": (0.90 + 0.02 * i, 0.10) for i in range(8)}
+    follow = {f"2026120{i + 1}": (1.0, -0.20) for i in range(8)}
+    against = {f"2026120{i + 1}": (1.0, 0.20) for i in range(8)}
+    _mk_hist(tmp_path, monkeypatch, mod,
+             {"510050": owner, "512880": follow, "510300": against})
+    html = _gft(mod, "20261208", codes=("510300", "512880"))
+    assert html.index("512880") < html.index("510300"), "未按整体保费列降序"
+    assert "整体保费列第1位" in html and "整体保费列第2位" in html
+    assert "整体保费列第3位" not in html, "只有两只标的却标了第三位"
+
+
+def test_group_follow_table_is_white_only(mod, follow_root):
+    """跟随率只数方向不表好坏：一律白字，禁上任何涨跌色。"""
+    html = _gft(mod, "20261208")
+    for bad in DIRECTION_COLORS:
+        assert bad not in html, f"跟随度表出现涨跌配色类 {bad}"
+    assert "num flat" in html
     assert mod.FOLLOW_MIN_N == 5
-    import re
-    for cls in re.findall(r'class="num ([a-z]+)"', html):
-        assert cls in ("na", "flat"), f"统计模块出现涨跌配色类 {cls}"
 
 
-def test_follow_stats_table_truncates_at_data_date(mod, hist_root):
-    """★防未来数据泄漏：截至 20261205 只剩 4 对 <5 ⇒ 只显「—」不出 r。"""
-    html = mod.follow_stats_table("20261205")
-    assert "（n=4）" in html
-    assert "（n=7）" not in html
-    assert "—" in html
+def test_group_follow_table_truncates_at_data_date(mod, follow_root):
+    """★防未来数据泄漏：截至 20261205 只剩 4 个相邻日 <5 ⇒ 整表不出跟随率。"""
+    html = _gft(mod, "20261205")
+    assert "不足" in html and "<table" not in html
+    assert "%·" not in html
 
 
-def test_follow_stats_table_zero_variance_gives_dash(mod, hist_root):
-    """零方差（其余四项 IV 恒定）→ 不给假读数，只显「—（n=…）」。"""
-    html = mod.follow_stats_table("20261208")
-    assert 'class="num na">—<span class="sub">（n=7）' in html
+def test_group_follow_table_missing_price_never_backfilled(
+        tmp_path, monkeypatch, mod):
+    """标的价格缺值的那天不配对、不计入分母，绝不反推。"""
+    owner = {f"2026120{i + 1}": (0.90 + 0.02 * i, 0.10) for i in range(8)}
+    hole = {f"2026120{i + 1}": (1.0, (None if i in (2, 3) else -0.2))
+            for i in range(8)}
+    _mk_hist(tmp_path, monkeypatch, mod, {"510050": owner, "512880": hole})
+    evs = mod._follow_events(mod._follow_history("20261208"), "510050", "512880")[0]
+    assert len(evs) == 5, f"缺价日未剔除，事件数 {len(evs)}"
 
 
-def test_follow_stats_table_failure_discloses_instead_of_fabricating(
-        mod, monkeypatch, tmp_path):
-    """数据缺失→如实披露未能生成，不得留空区块或填占位数值。"""
-    monkeypatch.setattr(mod, "PROJECT_ROOT", tmp_path)   # 没有 parquet
-    html = mod.follow_stats_table("20261208")
-    assert "未能生成" in html
-    assert "不以估算或占位数值填充" in html
+def test_group_follow_table_failure_discloses_instead_of_fabricating(mod):
+    """表内异常→如实披露未能生成，不得留空区块或填占位数值。"""
+    html = mod.group_follow_table(None, "510050", ["510050"], {}, "20261208")
+    assert "未能生成" in html and "不以估算或占位数值填充" in html
     assert "<table" not in html
+
+
+def test_group_follow_table_header_needs_same_day_row(mod, follow_root):
+    """表头读数必须来自本卡数据日：组主当日无行就如实报错，不拿更早一天冒充当日。"""
+    html = _gft(mod, "20261231")     # 表内最新只到 20261208
+    assert "未能生成" in html and "<table" not in html
+
+
+def test_render_inlines_follow_table_and_drops_bottom_module(mod, follow_root):
+    """v0.1.8 落位：表内嵌每组主表之后，底部大表整体删除。"""
+    cur = pd.concat([_mk_frame("510050", 1, 1.07),
+                     _mk_frame("512880", 0, None)])
+    html = mod.render(cur, cur.iloc[0:0], "20261208", "20261207", {}, {}, 37)
+    assert html.count("<th>标的（组内）</th>") == 1
+    assert "保费变动与价格涨跌的跟随关系" not in html, "底部旧统计模块未删除"
+    assert "跟随天数÷变化天数" in mod._footnote({}, [], {}, 37)
+    assert "底部统计模块口径" not in mod._footnote({}, [], {}, 37)
+
+
+def test_render_no_follow_table_for_fallback_group(mod, follow_root):
+    """兜底组无组主保费序列＝无统计对象，不渲染跟随表，也不得报异常。"""
+    html = mod.render(_mk_frame("512880", 0, None),
+                      _mk_frame("512880", 0, None).iloc[0:0],
+                      "20261208", "20261207", {}, {}, 37)
+    assert "<th>标的（组内）</th>" not in html
+    assert "未能生成" not in html, "无统计对象不是异常，不得报异常"
+
+
+def test_render_discloses_when_history_unreadable(mod, follow_root, monkeypatch):
+    """历史读不到＝异常：必须如实披露，不得静默消失被当成无异常。"""
+    def boom(_d):
+        raise RuntimeError("no parquet")
+    monkeypatch.setattr(mod, "_follow_history", boom)
+    cur = _mk_frame("510050", 1, 1.07)
+    html = mod.render(cur, cur.iloc[0:0], "20261208", "20261207", {}, {}, 37)
+    assert "全历史特征表读取失败" in html
+
+
+def test_follow_history_cache_reuses_one_read(mod, follow_root, monkeypatch):
+    """多组复用同一次读取：逐组重读＝白烧 IO。"""
+    calls = {"n": 0}
+    real = pd.read_parquet
+
+    def spy(*a, **kw):
+        calls["n"] += 1
+        return real(*a, **kw)
+
+    monkeypatch.setattr(pd, "read_parquet", spy)
+    for _ in range(3):
+        mod._follow_history("20261208")
+    assert calls["n"] == 1, f"历史表被重复读取 {calls['n']} 次"
+
+
+def test_follow_events_reuse_main_table_thresholds(mod, follow_root):
+    """★同一张卡不得有两套阈值：贵贱变化判据必须来自主表的 tri_state／
+    prem_change_state，比值三项用相对变化、溢价率两项用绝对差。"""
+    import inspect
+    body = inspect.getsource(mod._follow_events)
+    assert "tri_state(" in body and "prem_change_state(" in body
+    assert "price_state(" in body
+    for banned in ("0.98", "1.02", "abs(", "> 0.01", "< -0.01"):
+        assert banned not in body, f"跟随判定自造了阈值 {banned}"
 
 
 # ------------------------------------------- sticky 前提与模块信息记录
@@ -663,7 +830,7 @@ def test_render_drops_band_for_fallback_group(mod):
 def test_module_info_records_v017(mod):
     mi = mod.MODULE_INFO
     assert mi["version"] == mod.SCRIPT_VERSION
-    for fn in ("premium_band", "cell_mainnet", "follow_stats_table"):
+    for fn in ("premium_band", "cell_mainnet"):
         assert fn in mi["key_functions"], f"新函数未登记声明：{fn}"
     feats = " ".join(mi["preserved_features"])
     assert "主力净比" in feats and "组头" in feats
@@ -671,3 +838,16 @@ def test_module_info_records_v017(mod):
     assert "v0.1.7" in pits
     assert "overflow" in pits
     assert "未来数据泄漏" in pits
+
+
+def test_module_info_records_v018(mod):
+    mi = mod.MODULE_INFO
+    for fn in ("_owner_metrics", "_owner_tiers", "_owner_reading",
+               "_follow_history", "_follow_events", "_follow_rate",
+               "_tier_text", "group_follow_table"):
+        assert fn in mi["key_functions"], f"v0.1.8 新函数未登记声明：{fn}"
+    assert "follow_stats_table" not in mi["key_functions"], "已删函数仍挂在清单上"
+    feats = " ".join(mi["preserved_features"])
+    assert "事实计数统计" in feats and "不受有没有期权" in feats
+    pits = " ".join(mi["known_pitfalls"])
+    assert "登记约定" in pits and "净倾斜" in pits

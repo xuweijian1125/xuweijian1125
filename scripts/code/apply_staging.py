@@ -151,6 +151,20 @@ def _apply_incremental(current_dir: Path, new_dir: Path, files: list[dict]) -> N
         tmp_changes.write_text(
             json.dumps(single, ensure_ascii=False, indent=2), encoding="utf-8"
         )
+        # 留一份**不删除**的摘要（target -> [{op, name}]），供预检区分「声明里
+        # 写明的删除」与「代码自己悄悄消失的删除」。原先这份记录用完即删，
+        # 预检拿不到任何声明信息 ⇒ 对 delete_function 这类发布链自身提供的
+        # 合法删除也一律判错，两条规则互相矛盾、只能靠保留死代码绕开。
+        applied = new_dir / ".applied_operations.json"
+        summary = json.loads(applied.read_text(encoding="utf-8")) \
+            if applied.exists() else {}
+        summary[target_name] = [
+            {"op": op.get("op", "?"), "name": op.get("name", "")}
+            for op in operations
+        ]
+        applied.write_text(
+            json.dumps(summary, ensure_ascii=False, indent=1), encoding="utf-8"
+        )
         try:
             print(f"  [合并] {target_name}（{len(operations)} 个操作）")
             patch_apply.apply_changes_file(target_path, tmp_changes)
