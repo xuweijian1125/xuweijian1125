@@ -157,64 +157,72 @@ def _mk_frame(code, has_opt, ratio):
 
 
 def test_render_adds_valuation_column_without_misalignment(mod):
-    """排版同步锁（v0.1.7）：组头条恰 5 个 td，主表 7 列、每行恰 7 个 td。
+    """排版同步锁（v0.1.9）：主表 2 列、折叠区组头条与原读数表各恰 5 个 td。
 
-    ★v0.1.6 的「主表 11 列」已被 v0.1.7 取代（五项估值移入组顶汇总条），本用例
-    随之改锁新结构；列数与 td 数必须成对锁死——移列/删列漏改任一分支即整表错位。
+    ★v0.1.7 的「主表 7 列」已被 v0.1.9 取代：默认视图只留「标的＋预判标签串」，
+    原数据（含五项估值）全部折叠进「证据详情」。本用例随之改锁新结构；
+    列数与 td 数必须成对锁死——移列/删列漏改任一分支即整表错位。
     """
     cur = pd.concat([_mk_frame("510050", 1, 1.07),
                      _mk_frame("512880", 0, None)])
     prev = cur.iloc[0:0]
     html = mod.render(cur, prev, "20261229", "20261228", {}, {}, 37)
-    assert html.count("<th>整体保费贵贱") == 1   # 估值项只在组头条出现一次
-    # 夹具会形成两个分组（组主组＋兜底组）⇒ 主表表头随分组各出一个。
+    assert html.count("<th>整体保费贵贱") == 1  # 估值五项只在折叠区组头条出现一次
+    # 夹具会形成两个分组（组主组＋兜底组）⇒ 折叠区原读数表随分组各出一个。
     assert html.count("<th>主力净比") == 2
-    # ★按表头单元格筛表：v0.1.8 每组主表之后还有一张组内跟随度表（6 列 table），
-    #   按位置取 tbody 会把它的行混进主表对账；组头条的说明文字在 <table> 之前，
-    #   也不能用 split 后的块内文字识别，只能认表头。
-    tables = html.split("<table>")[1:]
+    # ★按表头筛表：v0.1.9 页面里有主表（2 列）、折叠区组头条（5 列）、折叠区
+    #   原读数表（5 列）与历史路径背景表（6 列）四类，按位置取 tbody 会串行，
+    #   只能认表头。用 <table 前缀切分以兼容带 class 的表标签。
+    import re
+    tables = re.split(r"<table\b", html)[1:]
     band = [t for t in tables if "<th>整体保费贵贱" in t][0]
-    assert band.count("<td") == 5, "组头条不是五项"
-    assert "1.07" in band and "略贵" in band     # 组主估值读数已移到组头条
-    assert [t for t in tables if "<th>标的（组内）" in t], "缺组内跟随度表"
-    main_rows = [seg for t in tables if "<th>主力净比" in t
+    assert band.count("<td") == 5, "折叠区组头条不是五项"
+    assert "1.07" in band and "略贵" in band   # 组主估值读数已移入折叠区
+    assert [t for t in tables if "<th>标的（组内）" in t], "缺历史路径背景表"
+    main_rows = [seg for t in tables if "预判标签串" in t
                  for seg in t.split("<tbody>")[1].split("<tr")[1:]]
     assert main_rows, "主表没有数据行"
     for seg in main_rows:
-        assert seg.count("<td") == 7, "主表行内 td 数与表头不齐"
-    assert '<td class="num na">—</td>' in "".join(main_rows)   # 缺值不反推
+        assert seg.count("<td") == 2, "主表行内 td 数与 2 列表头不齐"
+    assert '<td class="num na">—</td>' in html   # 缺值不反推（折叠区内）
 
 
 def test_render_column_order_valuation_first(mod):
-    """v0.1.7 主表列序锁：标的→现货现价→份额变化→主力净比→押注两列→其它信息。"""
+    """v0.1.9 列序锁：主表＝标的＋预判标签串；折叠区原读数表列序沿用旧口径。"""
     cur = pd.concat([_mk_frame("510050", 1, 1.07),
                      _mk_frame("512880", 0, None)])
     prev = cur.iloc[0:0]
     html = mod.render(cur, prev, "20261229", "20261228", {}, {}, 37)
-    thead = html.split("<thead>")[2].split("</thead>")[0]   # [1]组头条 [2]主表
     import re
-    names = re.findall(r"<th>([^<]+)", thead)
-    assert names == ["标的", "现货现价", "份额变化", "主力净比",
-                     "下跌恐慌押注", "上涨押注", "其它信息（按价值后排）"]
+    tables = re.split(r"<table\b", html)[1:]
+    main = [t for t in tables if "预判标签串" in t][0]
+    assert re.findall(r"<th[^>]*>([^<]+)", main.split("</thead>")[0]) == [
+        "标的（组内）", "预判标签串（点击行内「证据详情」看原数据）"]
+    ev = [t for t in tables if "<th>主力净比" in t][0]
+    assert re.findall(r"<th[^>]*>([^<]+)", ev.split("</thead>")[0]) == [
+        "现货现价", "份额变化", "主力净比", "下跌恐慌押注", "上涨押注"]
 
 
 def test_render_five_metric_values(mod):
     """五指标端到端读数锁：DPR/UPR 两位小数＋三档标签，溢价率占RV百分比
-    一位小数＋状态标签；无对照（前日缺）不上箭头。"""
+    一位小数＋状态标签；无对照（前日缺）不上箭头。
+
+    ★v0.1.9：五项估值已从组头移入「证据详情」折叠区（折叠≠删除，读数与档位
+    全部保留），故断言区块取组头条本体而非默认视图正文。
+    """
     cur = pd.concat([_mk_frame("510050", 1, 1.07),
                      _mk_frame("512880", 0, None)])
     prev = cur.iloc[0:0]
     html = mod.render(cur, prev, "20261229", "20261228", {}, {}, 37)
-    body = html.split("<tbody>")[1].split("</tbody>")[0]
+    seg = html.split('<div class="band">')[1].split("</table>")[0]
     # hv=0.1056、put=0.14、call=0.16、atm=0.113
-    assert "1.33" in body and "1.52" in body          # DPR/UPR
-    assert "+25.6% RV" in body and "+44.5% RV" in body  # DPrem/UPrem
-    assert "正溢价" in body
-    # 无箭头断言只限估值五列（行首五个 td）：现货列 chg=0.5 本该有↑，
+    assert "1.33" in seg and "1.52" in seg          # DPR/UPR
+    assert "+25.6% RV" in seg and "+44.5% RV" in seg  # DPrem/UPrem
+    assert "正溢价" in seg
+    # 无箭头断言只限估值五列（组头条行内五个 td）：现货列 chg=0.5 本该有↑，
     # 整行断言会把现货列的合法箭头误判成估值列缺陷。
     import re
-    first_row = body.split("</tr>")[0]
-    val_cells = "".join(re.findall(r"<td.*?</td>", first_row, re.S)[:5])
+    val_cells = "".join(re.findall(r"<td.*?</td>", seg, re.S)[:5])
     assert val_cells.count("无对照") == 5              # 五列前日均缺
     assert "↑" not in val_cells and "↓" not in val_cells
 
@@ -324,9 +332,9 @@ def test_footnote_discloses_valuation_bands(mod):
     assert "已实现波动率（年化）" in html
     assert "不做反推" in html
     assert "百分点" in html
-    # v0.1.7：五项估值已从主表列移入组顶汇总条，披露须跟随改口径（旧文案
-    # 「主表「整体保费贵贱」列」已随改版删除，此处锁定新位置表述）。
-    assert "每组顶部汇总条" in html
+    # v0.1.7 五项估值曾移入组顶汇总条；v0.1.9 再随「证据详情」折叠，披露须跟随
+    # 改口径（旧文案「主表「整体保费贵贱」列」已随改版删除，此处锁定新位置表述）。
+    assert "随证据详情折叠" in html
     assert "v0.1.7" in html
 
 
@@ -486,11 +494,14 @@ def test_cell_prem_rate_all_states_no_crash_no_direction_color(mod):
 
 def test_footnote_discloses_five_metrics(mod):
     html = mod._footnote({}, [], {}, 37)
+    # ★v0.1.9 合规改版：卡面禁用「确认」字样，旧词「已确认上线」已按方案删除，
+    #   本用例不再锁该词；改为锁合规侧的新表述。
     for s in ("整体保费贵贱", "下跌方向保费", "上涨方向保费",
               "下跌方向溢价率", "上涨方向溢价率",
               "正溢价", "负溢价", "近零", "绝对差",
-              "口径不同不可互替", "已确认上线"):
+              "口径不同不可互替"):
         assert s in html, f"脚注缺五指标披露：{s}"
+    assert "不作确认" in html      # 合规禁用词以否定式声明形式落地
     assert "2%" in html and "0.01" in html      # 新口径阈值披露
 
 
@@ -678,11 +689,16 @@ def test_group_follow_table_header_is_owner_premium_reading(mod, follow_root):
 
 
 def test_group_follow_table_compliance_words(mod, follow_root):
-    """合规与口径披露不得缺；「变贵算看跌」必须标为登记约定而非方向判断。"""
+    """合规与口径披露不得缺；「变贵算看跌」必须标为登记约定而非方向判断。
+
+    ★v0.1.9：表改名「历史路径背景」并改为折叠，声明句按方案第四节写作
+    「不作确认、不作因果、不作警报主依据」，故锁新句；买卖建议声明在脚注里。
+    """
     html = _gft(mod, "20261208")
-    for s in ("不构成因果结论与买卖建议", "登记约定", "持平不算变化", "事实统计",
-              "不反推、不伪造"):
-        assert s in html, f"跟随度表缺口径/合规披露：{s}"
+    for s in ("不作确认、不作因果、不作警报主依据", "登记约定", "持平不算变化",
+              "事实统计", "不反推、不伪造"):
+        assert s in html, f"历史路径背景表缺口径/合规披露：{s}"
+    assert "不构成买卖建议" in mod._footnote({}, [], {}, 37)
 
 
 def test_group_follow_table_tier_breakdown(mod, tmp_path, monkeypatch):
@@ -750,13 +766,18 @@ def test_group_follow_table_header_needs_same_day_row(mod, follow_root):
 
 
 def test_render_inlines_follow_table_and_drops_bottom_module(mod, follow_root):
-    """v0.1.8 落位：表内嵌每组主表之后，底部大表整体删除。"""
+    """v0.1.8 落位：表内嵌每组主表之后，底部大表整体删除。
+
+    ★v0.1.9：表改名「历史路径背景」，格内口径改叫「同向天数÷变化天数」，
+    旧词「跟随天数÷变化天数」按方案第五节禁用词登记要求不再出现。
+    """
     cur = pd.concat([_mk_frame("510050", 1, 1.07),
                      _mk_frame("512880", 0, None)])
     html = mod.render(cur, cur.iloc[0:0], "20261208", "20261207", {}, {}, 37)
     assert html.count("<th>标的（组内）</th>") == 1
     assert "保费变动与价格涨跌的跟随关系" not in html, "底部旧统计模块未删除"
-    assert "跟随天数÷变化天数" in mod._footnote({}, [], {}, 37)
+    assert "同向天数÷变化天数" in mod._footnote({}, [], {}, 37)
+    assert "跟随天数÷变化天数" not in mod._footnote({}, [], {}, 37)
     assert "底部统计模块口径" not in mod._footnote({}, [], {}, 37)
 
 
