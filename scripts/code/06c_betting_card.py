@@ -55,7 +55,7 @@ from typing import List, Optional, Tuple
 
 import pandas as pd
 
-SCRIPT_VERSION = "0.1.11"
+SCRIPT_VERSION = "0.1.12"
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -193,6 +193,7 @@ MODULE_INFO = {
         "_why_line",
         "_caliber_details",
         "plain_interpret",
+        "build_06c_margin_narrative",
     ],
     "preserved_features": [
         "只呈现风险定价痕迹，不含方向判断/买卖建议/价格预测",
@@ -236,6 +237,7 @@ MODULE_INFO = {
             "PCR/偏度/平值IV 状态复用 tri_state 本体（与证据详情同源），不另设阈值、不重算警报等级；「看跌保险/看涨端/追着买看跌」是产品名词，"
             "裸「看跌/看涨」当方向结论禁止；否定式免责句允许；数字全动态（份额亿份/主力百分点/现货百分比），缺值如实「今天没有读到」、solo 标「无对照」不反推；"
             "__other__ 兜底组不生成；fail-soft 任何异常返回「未能生成」披露块绝不抛出；样式三段→四段（新增 EXTRA_CSS_PLAIN 随 insert_function_after 落位）",
+        "v0.1.12 两融杠杆资金人话节（P1 纯展示，判据与数据零触碰）：人话解读块「接下来看」段后新增第六段「两融杠杆资金」，只读当日行 margin_balance/margin_deleverage_5d/margin_repay_buy_ratio（features_history 现有列，inputs 不变）；判据沿用 06 日报 _margin_suffix：d5≤−10% 快速去杠杆、<0 去杠杆、≥0 加杠杆或未去杠杆，无持平死区；rb≥1.005 标（净偿还）；余额单位元显示亿元；全缺写「今天没有读到两融，不推断」、部分缺写「无读数」不反推、d5 缺不判三态；只陈述余额变化事实，不写因果（去杠杆压制价格已实测证伪）不写方向，动机只写「可能是…只是推测」；模块级常量 ENABLE_06C_MARGIN_NARRATIVE=True 开关（翻转走发布链，不承诺配置热切换）；新函数自带 try/except 异常只输出「本节暂不可用」绝不抛出；不参与 verdict/温度/升级/冷却/代理强度",
     ],
     "known_pitfalls": [
         "严禁加入方向/看多/看空/崩溃价/安全垫/买卖/抄底等含投资建议语义的词",
@@ -317,6 +319,8 @@ MODULE_INFO = {
         "v0.1.11: fail-soft——plain_interpret 任何异常返回「未能生成」披露块绝不抛出（run 是 fail-soft，抛异常＝整张卡静默不生成日链照常绿）"
             "；__other__ 兜底组无组主保费可解释不生成解读块；解读块插入点＝alert 卡 L.append('</div>') 之后、<table> 之前，"
             "仅 gcode!='__other__' 且 gcode in cur.index 时调用",
+        "v0.1.12(两融节): 判据必须沿用 06 日报 _margin_suffix 口径（d5<=-0.10 快速去杠杆/<0 去杠杆/>=0 加杠杆或未去杠杆，rb>=1.005 净偿还），禁另造死区或「基本持平」态（P0 拍板）；margin_balance 单位是元，显示须 /1e8 转亿元，直接当亿元显示＝读数放大一亿倍",
+        "v0.1.12: ENABLE_06C_MARGIN_NARRATIVE 是模块级常量，发布工具无新增常量 op，随 build_06c_margin_narrative 经 insert_function_after(anchor=plain_interpret) 落位（同 EXTRA_CSS_PLAIN 做法）；回滚＝版本回退或发布常量=False 新版本，不承诺配置热切换；新节自带 try/except 异常只输出「本节暂不可用」，禁抛到外层（run fail-soft 抛出＝整卡静默降级）；缺值不反推不补齐，159915/159901 无逐标的两融如实写「今天没有读到两融」",
     ],
 }
 
@@ -1930,6 +1934,9 @@ def plain_interpret(date, gname, gcode, prof, states, fund, verdict, r, p,
             obs.append("资金面是否继续同向")
         obs_txt = "；".join(f"{'①②③④'[i]}{s}" for i, s in enumerate(obs))
 
+        margin_html = ""
+        if ENABLE_06C_MARGIN_NARRATIVE:
+            margin_html = build_06c_margin_narrative(r)
         return ('<details class="plain" open>'
                 '<summary>人话解读（默认展开）｜把当天数据讲成市场故事</summary>'
                 '<div class="plain-body">'
@@ -1939,6 +1946,7 @@ def plain_interpret(date, gname, gcode, prof, states, fund, verdict, r, p,
                 f"<p><b>可能动机</b>：{p4}</p>"
                 f"<p><b>不能误读成</b>：{'；'.join(neg)}。</p>"
                 f"<p><b>接下来看</b>：{obs_txt}。</p>"
+                f"{margin_html}"
                 "</div></details>")
     except Exception as e:                      # noqa: BLE001
         return ('<details class="plain" open>'
@@ -1946,6 +1954,56 @@ def plain_interpret(date, gname, gcode, prof, states, fund, verdict, r, p,
                 '<div class="plain-body"><p>⚠ 本组人话解读本次未能生成'
                 f'（{type(e).__name__}），如实披露，不以估算或占位结论填充；'
                 '原始读数见下方证据详情。</p></div></details>')
+
+ENABLE_06C_MARGIN_NARRATIVE = True   # P1 两融人话节开关（模块级常量；翻转走发布链，不承诺配置热切换）
+
+
+def build_06c_margin_narrative(r):
+    """两融杠杆资金人话节（P1 纯展示，不参与 verdict/温度/升级/冷却）。
+
+    判据沿用 06 日报 _margin_suffix（P0 拍板）：d5<=-0.10 快速去杠杆、
+    <0 去杠杆、>=0 加杠杆或未去杠杆，无持平死区；rb>=1.005 标（净偿还）。
+    缺值不反推：全缺写「今天没有读到两融，不推断」，部分缺写「无读数」，
+    d5 缺不判三态。只陈述余额变化事实，不写因果（去杠杆压制价格已实测
+    证伪）、不写方向；动机只写「可能是…只是推测」。自带 try/except，
+    异常只输出「本节暂不可用」，绝不抛到外层（run 是 fail-soft，
+    抛出＝整卡静默降级）。margin_balance 单位元，显示 /1e8 亿元。
+    """
+    try:
+        bal = _as_float(r.get("margin_balance"))
+        d5 = _as_float(r.get("margin_deleverage_5d"))
+        rb = _as_float(r.get("margin_repay_buy_ratio"))
+        if bal is None and d5 is None and rb is None:
+            return "<p><b>两融杠杆资金</b>：今天没有读到两融，不推断。</p>"
+        parts = []
+        parts.append(f"两融余额{bal / 1e8:.2f}亿元" if bal is not None
+                     else "两融余额无读数")
+        word = None
+        if d5 is not None:
+            parts.append(f"5日变化{d5:+.1%}")
+            if d5 <= -0.10:
+                word = "快速去杠杆"
+            elif d5 < 0:
+                word = "去杠杆"
+            else:
+                word = "加杠杆或未去杠杆"
+        else:
+            parts.append("5日变化无读数")
+        if rb is not None:
+            parts.append(f"偿还买入比{rb:.2f}"
+                         + ("（净偿还）" if rb >= 1.005 else ""))
+        head = "，".join(parts)
+        if word is not None:
+            body = ("按06日报口径，杠杆资金在" + word + "。"
+                    "这只说明杠杆资金余额在变，不能说明会压制价格，"
+                    "也不能说明方向；可能是获利了结、风险偏好变化或被动调整，"
+                    "只是推测。")
+        else:
+            body = "5日变化无读数，不判断杠杆资金动向，不推断。"
+        return f"<p><b>两融杠杆资金</b>：{head}。{body}</p>"
+    except Exception:                           # noqa: BLE001
+        return ("<p><b>两融杠杆资金</b>：本节暂不可用，如实披露，"
+                "不以估算或占位结论填充。</p>")
 
 
 def summary_cards(groups_data, n_total, own_codes, proxy_codes, fund_cnt,
