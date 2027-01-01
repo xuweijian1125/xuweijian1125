@@ -55,7 +55,7 @@ from typing import List, Optional, Tuple
 
 import pandas as pd
 
-SCRIPT_VERSION = "0.1.10"
+SCRIPT_VERSION = "0.1.11"
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -192,6 +192,7 @@ MODULE_INFO = {
         "_now_line",
         "_why_line",
         "_caliber_details",
+        "plain_interpret",
     ],
     "preserved_features": [
         "只呈现风险定价痕迹，不含方向判断/买卖建议/价格预测",
@@ -229,6 +230,12 @@ MODULE_INFO = {
             "，走贵/走便宜后必带（当前档位），档位取 prof[lbl]['pct']与折叠区同源；成员方向标签冠「组主：」并带（代理），只给侧别升温摘要不逐项重复；"
             "图例缩到三条＋观察定义（观察＝有变化但未达到升级条件）；统计口径移「口径说明」折叠块（mix格数/分位窗口/死区/代理阈值全动态或引用同源常量）；路径表 summary 缩短一句话、"
             "展开后首行「看占比，不看因果」，其余口径文本逐字保留；冷却文案「同类型警报 24 小时内冷却」→「同类型24小时内不升级」（apply_cooldown 判据体逐字未动）",
+        "v0.1.11 人话解读卡 v1.3（纯解读层，判据与数据零触碰）：每个组主 alert 卡后、成员表格前新增默认展开的「人话解读」块（details.plain open，"
+            "浅底色＋左侧色条与 alert 区分），固定五段式＝①时间地点主角②今天发生了什么（现货/份额/主力/普通保险/看跌保险/更远端看跌保险，只带关键数字）"
+            "③这些现象代表什么④可能是什么动机（只写「可能是…只是推测，不是事实」）⑤不能误读成什么＋接下来看什么（2–4 个观察条件）；只消费 build_group_data 算好的 prof/states/verdict/fund，"
+            "PCR/偏度/平值IV 状态复用 tri_state 本体（与证据详情同源），不另设阈值、不重算警报等级；「看跌保险/看涨端/追着买看跌」是产品名词，"
+            "裸「看跌/看涨」当方向结论禁止；否定式免责句允许；数字全动态（份额亿份/主力百分点/现货百分比），缺值如实「今天没有读到」、solo 标「无对照」不反推；"
+            "__other__ 兜底组不生成；fail-soft 任何异常返回「未能生成」披露块绝不抛出；样式三段→四段（新增 EXTRA_CSS_PLAIN 随 insert_function_after 落位）",
     ],
     "known_pitfalls": [
         "严禁加入方向/看多/看空/崩溃价/安全垫/买卖/抄底等含投资建议语义的词",
@@ -294,6 +301,22 @@ MODULE_INFO = {
             "现行 mix_pair 判据实测 15/92）",
         "v0.1.10: member_tags 方向只给侧别摘要（下跌侧升温/上涨侧升温/双向升温/双侧保费回落/预判未更新/缺值／无对照），代理行冠「组主："
             "」带（代理），禁逐项重复组卡走贵/走便宜；自身读数行（组主本人）不带代理；标签白字不上涨跌色",
+        "v0.1.11(人话解读): plain_interpret 是纯解读层，verdict 五元组必须由 build_group_data 传入（含冷却后等级）"
+            "，禁卡内重算 owner_alert_profile/apply_cooldown——重算得未冷却等级，与组卡两种说法；五项状态/档位取 prof[lbl]['state'/'pct']，"
+            "states 仅作 prof 缺项时同源兜底",
+        "v0.1.11: PCR/偏度/平值IV 状态必须复用 tri_state(gv,pv) 本体（与证据详情同一套判据函数），禁另写阈值；defense_warm＝dp_st=='up' and dp_tier=='正溢价'（下跌溢价走贵且正溢价才判防御升温）"
+            "，solo/flat/na 一律不判升温",
+        "v0.1.11: 动机句固定「可能是…这些只是推测，不是事实」，禁写「这说明大资金在…」；不输出方向结论、不作买卖信号；否定式免责句（不是…/不能读成…）"
+            "允许；「看跌保险/看涨端/追着买看跌/加看跌保护」是产品名词允许，裸「看跌/看涨」当方向判断禁止（合规扫描按名词短语豁免＋否定式窗口豁免）",
+        "v0.1.11: 数字全动态禁写死（含用户示例 1.40%/4.11亿份/+0.17%/2.0到2.4）；缺值如实「今天没有读到」、solo 标「无对照」"
+            "不反推；墙位三态（钉区间/破CallWall/破PutWall）数字取 near_put_wall/near_call_wall 经 _as_float 格式化 {:.2f}，"
+            "只陈述挂单结构事实必带「不是方向结论」",
+        "v0.1.11: EXTRA_CSS_PLAIN 是模块级常量，发布工具无新增常量 op，随 plain_interpret 经 insert_function_after(anchor=group_alert_card) 一起落位（同 v0.1.7 EXTRA_CSS 做法）"
+            "；render 样式拼接三段→四段 {CSS}{EXTRA_CSS}{EXTRA_CSS_V11}{EXTRA_CSS_PLAIN}，旧三段是其前缀子串，"
+            "既有守护测试 test_betting_card_readability_v12 的三段锁仍命中无需改",
+        "v0.1.11: fail-soft——plain_interpret 任何异常返回「未能生成」披露块绝不抛出（run 是 fail-soft，抛异常＝整张卡静默不生成日链照常绿）"
+            "；__other__ 兜底组无组主保费可解释不生成解读块；解读块插入点＝alert 卡 L.append('</div>') 之后、<table> 之前，"
+            "仅 gcode!='__other__' 且 gcode in cur.index 时调用",
     ],
 }
 
@@ -613,12 +636,14 @@ def render(cur, prev, date, prev_date, ov_payload, idx_names, n_days):
 
     v1.2：图例缩到三条＋观察定义；统计口径移「口径说明」折叠块；组卡证据行
     传入代理三档计数。主表结构、折叠区、路径表、脚注一律不动。
+    v1.3：组主 alert 卡后、成员表格前插入默认展开的人话解读块（纯解读层，
+    只消费 build_group_data 的结论，不改任何判定）；样式三段→四段。
     n_days＝历史特征表实测交易日数（脚注用，不写死）。
     """
     L = []
     L.append("<!DOCTYPE html><html lang=zh-CN><head><meta charset=utf-8>")
     L.append("<title>期权防御预判警报卡 " + date + "</title><style>"
-             f"{CSS}{EXTRA_CSS}{EXTRA_CSS_V11}</style></head><body>")
+             f"{CSS}{EXTRA_CSS}{EXTRA_CSS_V11}{EXTRA_CSS_PLAIN}</style></head><body>")
     L.append(f"<h1>期权防御预判警报器 · {date}</h1>")
     L.append(f'<div class="meta">数据日 <b>{date}</b>（对照前一日 <b>{prev_date}</b>）'
              f' ｜ 标的 <b>{len(cur)}</b> 只 ｜ 分组依据 <b>实测成分股重叠覆盖率</b>'
@@ -681,6 +706,17 @@ def render(cur, prev, date, prev_date, ov_payload, idx_names, n_days):
                      f'的重叠均低于 {MIN_COV:.0%}，无组主保费可作代理依据。</div>'
                      '<div class="au"><b>使用方式</b>：仅作复盘。</div></div>')
         L.append("</div>")
+
+        # v1.3 人话解读块：alert 卡后、成员表格前，默认展开；仅组主组生成，
+        # __other__ 兜底组无组主保费可解释，不生成。解读层不改任何判定。
+        if gd["gcode"] != "__other__" and gd["gcode"] in cur.index:
+            L.append(plain_interpret(
+                date, gd["gname"], gd["gcode"], gd["prof"], gd["states"],
+                gd["fund"], (gd["peak"], gd["crowd"], gd["dims"],
+                             gd["alert"], gd["use"]),
+                cur.loc[gd["gcode"]],
+                prev.loc[gd["gcode"]] if gd["gcode"] in prev.index else None,
+                gd["mix_n"], gd["mix_d"], gd["proxy_tags"]))
 
         L.append('<table><thead><tr><th>标的（组内）<br>'
                  '<span class="sub">名称＋代码＋数据来源</span></th>'
@@ -1619,6 +1655,297 @@ def group_alert_card(gname, gcode, prof, source, proxy, states, fund,
                 f'（{type(e).__name__}）</span></div>'
                 "<div class='ax'>如实披露，不以估算或占位结论填充；"
                 "原始读数见下方证据详情。</div></div>")
+
+EXTRA_CSS_PLAIN = """
+/* v0.1.11 人话解读块：浅底色＋左侧色条，与 alert 区分 */
+details.plain{margin:0 0 10px;background:#1c2430;border-left:3px solid #5f8a7a;
+              border-radius:0 6px 6px 0;padding:8px 13px}
+details.plain>summary{cursor:pointer;font-size:13px;font-weight:600;
+                      color:#cfe3d8;list-style:none}
+details.plain>summary::-webkit-details-marker{display:none}
+details.plain>summary::before{content:"▾ ";color:#5f8a7a}
+details.plain .plain-body{font-size:12.5px;color:#c3ccd9;line-height:1.8;
+                          margin-top:6px}
+details.plain .plain-body p{margin:6px 0}
+"""
+
+
+def plain_interpret(date, gname, gcode, prof, states, fund, verdict, r, p,
+                    mix_n=0, mix_d=0, proxy_tags=None):
+    """组主人话解读块（v1.3 五段式，默认展开）：把当天数据讲成市场故事。
+
+    ★纯解读层：verdict＝(高峰,拥挤,维度,警报,使用方式) 必须由 build_group_data
+    传入（含冷却后等级），禁重算；五项状态/档位取 prof[lbl]['state'/'pct']，
+    states 仅作 prof 缺项时的同源兜底；PCR/偏度/平值IV 复用 tri_state 本体
+    （与证据详情同一套判据函数，不另写阈值）。
+    ★文案红线：动机只写「可能是…只是推测，不是事实」；不输出方向结论、
+    不作买卖信号；否定式免责句允许；「看跌保险/看涨端/追着买看跌」是产品
+    名词，裸「看跌/看涨」当方向判断禁止。数字全动态（份额亿份/主力百分点/
+    现货百分比），缺值如实「今天没有读到」，solo 标「无对照」不反推。
+    ★fail-soft：任何异常返回「未能生成」披露块，绝不抛出（run 是 fail-soft，
+    抛异常＝整张卡静默不生成）。
+    """
+    try:
+        pk, cw, dims, al, use = verdict
+        prof = prof or {}
+
+        def it(k):
+            d = prof.get(_FOLLOW_COLS[k]) or {}
+            st_ = d.get("state") or (
+                states[k] if states and k < len(states) else "na")
+            return st_, d.get("pct", "—")
+
+        def gv(k):
+            return r.get(k)
+
+        def pv(k):
+            return p.get(k) if p is not None else None
+
+        def st(k):
+            return tri_state(gv(k), pv(k))[1]
+
+        def wall_txt(v):
+            f = _as_float(v)
+            return None if f is None else f"{f:.2f}"
+
+        ho = _as_float(gv("has_option"))
+        has_opt = ho is not None and ho == 1
+        chg_v = _as_float(gv("chg"))
+        share_c, share_p = _as_float(gv("share")), _as_float(pv("share"))
+        mn = _as_float(gv("mainnet"))
+        o_st, o_tier = it(0)
+        d_st, d_tier = it(1)
+        dp_st, dp_tier = it(3)
+        up_st, up_tier = it(4)
+        pcr_st, vol_st = st("near_pcr"), st("near_pcr_vol")
+        skew_st = st("near_skew")
+        atm_st = st("near_atm_iv")
+        ws = gv("near_wall_state")
+        defense_warm = dp_st == "up" and dp_tier == "正溢价"
+
+        # ── 段1 时间地点主角 ──
+        p1 = (f"{date}，{gname}（{gcode}）这个组，"
+              + ("组主自己读到期权数据。" if has_opt else
+                 "组主今天没有自身期权读数，下面只按已有读数解释。"))
+
+        # ── 段2 今天发生了什么（现货/份额/主力＋普通/看跌/更远端保险）──
+        s1 = []
+        if chg_v is None:
+            s1.append("今天没有读到现货涨跌")
+        elif chg_v > 0:
+            s1.append(f"当天现货涨{abs(chg_v):.2f}%")
+        elif chg_v < 0:
+            s1.append(f"当天现货跌{abs(chg_v):.2f}%")
+        else:
+            s1.append("当天现货基本持平")
+        if share_c is not None and share_p is not None:
+            dshare = share_c - share_p
+            sh_st = tri_state(share_c, share_p, FUND_SHARE_DEAD)[1]
+            if sh_st == "up":
+                s1.append(f"份额多了{abs(dshare):.2f}亿份")
+            elif sh_st == "down":
+                s1.append(f"份额少了{abs(dshare):.2f}亿份")
+            else:
+                s1.append("份额与昨天基本持平")
+        else:
+            s1.append("今天没有读到份额对照")
+        if mn is None:
+            s1.append("主力净比无读数")
+        else:
+            s1.append(f"主力净比{mn:+.2f}%")
+        fund_word = {"配合": "资金面算配合", "背离": "资金面出现背离",
+                     "无信号": "资金面没有明显信号",
+                     "缺值": "资金读数缺值"}.get(fund, "资金读数缺值")
+        sent1 = "，".join(s1) + "，" + fund_word + "。"
+
+        def chg_suffix(st_):
+            return {"up": "，比昨天贵", "down": "，比昨天便宜",
+                    "flat": "，预判未更新",
+                    "solo": "（今天有读数、无对照）", "na": ""}.get(st_, "")
+
+        o_base = {"偏便宜": "普通保险不贵",
+                  "接近合理": "普通保险定价接近合理",
+                  "略贵": "普通保险略贵"}.get(o_tier)
+        s2 = ("今天没有读到普通保险" if o_base is None
+              else o_base + chg_suffix(o_st))
+        d_base = {"偏便宜": "看跌保险绝对也不贵",
+                  "接近合理": "看跌保险绝对定价接近合理",
+                  "略贵": "看跌保险绝对定价略贵"}.get(d_tier)
+        s2 += ("；今天没有读到看跌保险" if d_base is None
+               else "；" + d_base + chg_suffix(d_st)) + "。"
+        if dp_st == "up":
+            if dp_tier == "正溢价":
+                s3 = "但更远端的看跌保险相对变贵，额外要价在变大"
+            elif dp_tier == "近零":
+                s3 = "更远端看跌保险的额外要价微微变大"
+            else:
+                s3 = "更远端看跌保险的相对定价在回升，但仍处于折价"
+        elif dp_st == "down":
+            s3 = "更远端看跌保险的额外要价在收窄"
+        elif dp_st == "flat":
+            s3 = "更远端看跌保险的额外要价与昨天基本持平（预判未更新）"
+        elif dp_st == "solo":
+            s3 = "更远端看跌保险今天有读数、无对照"
+        else:
+            s3 = "今天没有读到更远端看跌溢价"
+        if up_st == "up" and up_tier == "近零":
+            s3 += "，看涨端也微微变贵，不是单边押跌"
+        elif up_st == "up":
+            s3 += "，看涨端的额外要价也在变大"
+        elif up_st == "down":
+            s3 += "，看涨端的额外要价在收窄"
+        elif up_st == "flat":
+            s3 += "，看涨端预判未更新"
+        elif up_st == "solo":
+            s3 += "，看涨端今天有读数、无对照"
+        else:
+            s3 += "，今天没有读到看涨端溢价"
+        p2 = sent1 + s2 + s3 + "。"
+
+        # ── 段3 这些现象代表什么（每句只在对应状态成立时输出）──
+        mean = []
+        if defense_warm:
+            mean.append("有人愿意为「跌得比大家当前预期更深」多掏钱，"
+                        "深度下跌的防御需求在升温")
+        elif dp_st == "up":
+            mean.append("更远端看跌端的要价微微变大，防御痕迹存在但不强")
+        if atm_st == "down" and o_tier == "偏便宜":
+            mean.append("普通未来涨跌预期在降，最近实际涨跌很猛，"
+                        "所以普通保险显得便宜")
+        elif atm_st == "up":
+            mean.append("普通未来涨跌预期在上升")
+        if pcr_st == "up" and vol_st == "down":
+            mean.append("存量上慢慢加看跌保护，当天没有追着买看跌")
+        elif pcr_st == "up" and vol_st == "up":
+            mean.append("存量与当天成交都在偏向看跌保护")
+        elif pcr_st == "down" and vol_st == "up":
+            mean.append("存量看跌保护在减少，但当天成交在追着买看跌")
+        elif pcr_st == "down" and vol_st == "down":
+            mean.append("存量与当天成交的看跌保护都在退")
+        elif pcr_st == "up":
+            mean.append("存量看跌持有量在增加")
+        elif pcr_st == "down":
+            mean.append("存量看跌持有量在减少")
+        if skew_st == "down":
+            mean.append("看跌相对看涨的贵度没有继续拉大")
+        elif skew_st == "up":
+            mean.append("看跌相对看涨的贵度在拉大")
+        if ws == "钉区间":
+            lo, hi = wall_txt(gv("near_put_wall")), wall_txt(gv("near_call_wall"))
+            if lo and hi:
+                mean.append(f"现货目前处在{lo}到{hi}的挂单密集区里，"
+                            "这是挂单结构，不是方向结论")
+        elif ws == "破CallWall":
+            hi = wall_txt(gv("near_call_wall"))
+            if hi:
+                mean.append(f"现货已突破挂单密集区上沿{hi}，"
+                            "只陈述挂单结构事实，不是方向结论")
+        elif ws == "破PutWall":
+            lo = wall_txt(gv("near_put_wall"))
+            if lo:
+                mean.append(f"现货已跌破挂单密集区下沿{lo}，"
+                            "只陈述挂单结构事实，不是方向结论")
+        if fund == "配合":
+            if (mn is not None and mn > 0 and share_c is not None
+                    and share_p is not None and share_c > share_p):
+                mean.append("份额和主力同向偏正，但不能证明大资金")
+            else:
+                mean.append("份额和主力同向偏负，资金在退，同样不能证明大资金意图")
+        elif fund == "背离":
+            mean.append("份额和主力方向相反，资金痕迹背离，读不出统一意图")
+        if al in ("预判拥挤", "显著拥挤"):
+            mean.append("多项保费预判处于高位且推进受阻"
+                        "（预判拥挤，不是仓位拥挤，不是反向信号）")
+        if dp_st == "up" and up_st == "up":
+            mean.append("两边都有一点动作，信号混合")
+        p3 = ("；".join(mean) if mean else
+              "今天的读数读不出明显的防御升温痕迹，只记录变化") + "。"
+
+        # ── 段4 可能是什么动机（只写「可能是」，按状态组合选）──
+        motives = []
+        if dp_st == "up":
+            if chg_v is not None and chg_v > 0:
+                motives.append("上涨后锁利润")
+            motives += ["事件前买保险", "组合对冲", "卖保险的一方回补深跌风险"]
+        if pcr_st == "up" and vol_st == "down":
+            motives.append("存量慢慢加保护")
+        if not motives:
+            if o_st == "up" or atm_st == "up":
+                motives.append("对未来涨跌预期上升而提前买普通保险")
+            else:
+                motives.append("常规仓位调整，读数里看不出明确防御动机")
+        mtxt = (motives[0] if len(motives) == 1 else
+                "、".join(motives[:-1]) + "，或者" + motives[-1])
+        p4 = f"可能是{mtxt}。这些只是推测，不是事实。"
+
+        # ── 段5 不能误读成什么＋接下来看什么（按状态组合动态选）──
+        neg = ["以上只是当天定价痕迹的解释，不是方向判断，也不是买卖信号"]
+        if defense_warm:
+            why = []
+            if o_tier == "偏便宜":
+                why.append("普通保险不贵")
+            if atm_st == "down":
+                why.append("普通未来涨跌预期还在降")
+            if up_st == "up" and up_tier == "近零":
+                why.append("看涨端也微微变贵")
+            s = "不能读成全面恐慌"
+            if why:
+                s += ("：" + "、".join(why)
+                      + "，所以是防御需求升温、信号混合、两边都有一点动作")
+            neg.append(s)
+            neg.append("也不是风险情绪稳定、不是下跌可能性不高、"
+                       "不是无方向震荡，更不能读成「大资金博反弹」")
+        if al in ("观察", "静默", "证据不足"):
+            reasons = []
+            if "24小时内不升级" in str(use):
+                reasons.append("同类型刚触发过")
+            if mix_d and mix_n * 2 >= mix_d:
+                reasons.append("证据混合（档位两端同现占比高）")
+            if proxy_tags and any(t == "弱" for t in proxy_tags):
+                reasons.append("部分成员代理证据偏弱")
+            base = {"观察": "这组只是观察：有变化但未达到升级条件，不升级",
+                    "静默": "这组静默：今天没有值得升级的变化",
+                    "证据不足": "这组证据不足，仅作复盘"}.get(al, "")
+            if reasons:
+                base += "，因为" + "、".join(reasons)
+            neg.append(base)
+        obs = []
+        if dp_st == "up":
+            obs.append("更远端的看跌保险是否继续变贵")
+        if pcr_st == "up":
+            obs.append("看跌合约持有量是否继续增加")
+        if pcr_st == "up" and vol_st == "down":
+            obs.append("当天成交是否也开始追看跌")
+        if ws == "钉区间":
+            lo, hi = wall_txt(gv("near_put_wall")), wall_txt(gv("near_call_wall"))
+            if lo and hi:
+                obs.append(f"现货是否跌破{lo}到{hi}这个挂单密集区")
+        elif ws in ("破CallWall", "破PutWall"):
+            obs.append("现货是否回到挂单密集区之内")
+        if atm_st == "down":
+            obs.append("普通未来涨跌预期是否止跌")
+        obs.append("上述变化是否连续多日持续（单日变化不构成升级依据）")
+        obs = obs[:4]
+        if len(obs) < 2:
+            obs.append("资金面是否继续同向")
+        obs_txt = "；".join(f"{'①②③④'[i]}{s}" for i, s in enumerate(obs))
+
+        return ('<details class="plain" open>'
+                '<summary>人话解读（默认展开）｜把当天数据讲成市场故事</summary>'
+                '<div class="plain-body">'
+                f"<p>{p1}</p>"
+                f"<p><b>今天发生了什么</b>：{p2}</p>"
+                f"<p><b>这代表</b>：{p3}</p>"
+                f"<p><b>可能动机</b>：{p4}</p>"
+                f"<p><b>不能误读成</b>：{'；'.join(neg)}。</p>"
+                f"<p><b>接下来看</b>：{obs_txt}。</p>"
+                "</div></details>")
+    except Exception as e:                      # noqa: BLE001
+        return ('<details class="plain" open>'
+                '<summary>人话解读（默认展开）｜把当天数据讲成市场故事</summary>'
+                '<div class="plain-body"><p>⚠ 本组人话解读本次未能生成'
+                f'（{type(e).__name__}），如实披露，不以估算或占位结论填充；'
+                '原始读数见下方证据详情。</p></div></details>')
 
 
 def summary_cards(groups_data, n_total, own_codes, proxy_codes, fund_cnt,

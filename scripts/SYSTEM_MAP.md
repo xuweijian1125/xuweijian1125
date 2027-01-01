@@ -436,7 +436,7 @@
 <!-- AUTO_START：以下由 update_map.py 自动生成，勿手动修改 -->
 
 
-_自动生成时间：2026-12-31 18:23:51_
+_自动生成时间：2027-01-01 09:51:17_
 
 ### 模块清单
 
@@ -452,7 +452,7 @@ _自动生成时间：2026-12-31 18:23:51_
 | 05b_structure_validation.py | 0.1.13 | data/features/features_history.parquet, data/indicators/indicators_{date}.parquet（可选） | data/validation/structure_{date}.parquet, data/validation/structure_events_history.parquet, data/validation/structure_report_{date}.xlsx, data/validation/structure_summary_{date}.md |
 | 06_report.py | 0.6.21 | data/features/features_pct_{date}.parquet, data/features/features_today_{date}.parquet | 日报/期权观测系统/归档/daily_report_{date}.md（完整版归档，按日留存）, 日报/期权观测系统/最新/最新日报.md（完整版，每次覆盖，有日期守卫） |
 | 06b_b2b_report.py | 0.4.14 | data/features/features_pct_{date}.parquet, data/features/features_today_{date}.parquet, data/validation/structure_{date}.parquet（经 06_report._load_structure_map） | 日报/期权观测系统/归档/b2b_report_{date}.md（B2B 版归档，按日留存）, 日报/期权观测系统/最新/最新B2B日报.md（B2B 版，每次覆盖，有日期守卫）；条件产物（依赖本机 Word/Pillow，缺库只提醒不阻断）：日报/期权观测系统/归档/b2b_report_{date}.pdf（需本机 Word，缺则跳过）, 日报/期权观测系统/归档/b2b_report_{date}.png（微信长图，需 Pillow）, 日报/期权观测系统/归档/盘友圈文章_{date}.md, 日报/期权观测系统/归档/异动榜卡片_{date}.png（需 Pillow）, 日报/期权观测系统/最新/最新B2B日报.pdf（Word 在场时复制）, 日报/期权观测系统/最新/最新B2B日报.png（Pillow 在场时复制）, 日报/期权观测系统/最新/最新盘友圈文章稿.md, 日报/期权观测系统/最新/最新异动榜卡片.png（Pillow 在场时复制） |
-| 06c_betting_card.py | 0.1.9 | data/features/features_history.parquet（03 产出，标的级日度）, data/index_weights/宽基行业重叠_实测.json（实测成分股重叠覆盖率）, data/index_weights/industry/_fetch_meta.json（行业指数权威中文名） | 日报/期权观测系统/最新/期权押注解读卡_{date}.html（阅读件，每次覆盖）, 日报/期权观测系统/归档/期权押注解读卡_{date}.html（按日留存）, data/card_status.json（运行状态账本：ok/skipped/failed + 字节数 + 落盘目标 + 时间戳） |
+| 06c_betting_card.py | 0.1.10 | data/features/features_history.parquet（03 产出，标的级日度）, data/index_weights/宽基行业重叠_实测.json（实测成分股重叠覆盖率）, data/index_weights/industry/_fetch_meta.json（行业指数权威中文名） | 日报/期权观测系统/最新/期权押注解读卡_{date}.html（阅读件，每次覆盖）, 日报/期权观测系统/归档/期权押注解读卡_{date}.html（按日留存）, data/card_status.json（运行状态账本：ok/skipped/failed + 字节数 + 落盘目标 + 时间戳） |
 | 06r_interpret_report.py | 0.6.2 | data/features/features_pct_{date}.parquet, data/validation/structure_{date}.parquet（经 06._load_structure_map）, data/features/long_history_pct_current.parquet（04b 产出，缺失则观测节降级跳过）, data/features/pcr_long_history_current.parquet（04c 产出，缺失则观测节降级跳过）, data/features/pcr_long_history_state.json（04c 记账，跨源偏差/截断等披露字段来源） | 日报/期权观测系统/归档/interpret_{date}.md（内部归档，按日留存）, 日报/期权观测系统/最新/最新解读报告.md（每次覆盖） |
 | 07_scorecard.py | 0.1.16 | data/features/features_history.parquet | data/scorecard/scorecard_{date}.xlsx, data/scorecard/scorecard_summary_{date}.md |
 
@@ -516,6 +516,7 @@ _自动生成时间：2026-12-31 18:23:51_
 - [ ] v0.1.7 排版改版＋统计模块：五项估值从主表列移入每组组头汇总条（premium_band，sticky 锁定组顶；__other__ 兜底组无组主不出条）；主表 7 列新序：标的→现货现价（价格涨跌）→份额变化→主力净比→下跌恐慌押注→上涨押注→其它信息；主力净比＝mainnet 源列直显（cell_mainnet，正红负绿零白、当日快照无箭头）；卡片底部新增follow_stats_table 统计模块：六组主×五项指标 Δ保费（绝对差）与价格涨跌的同日/次日 Pearson 相关＋配对数，n<FOLLOW_MIN_N=5 显「—」，池化行合并六组主；只读观测、相关≠因果、不构成买卖建议（v0.1.7 发布记录，该底部模块已被 v0.1.8 组内表替代）
 - [ ] v0.1.8 组内路径统计表（v0.1.9 改名「历史路径背景」）＝事实计数统计（非相关性）：表头＝组主五项保费当日读数＋档位，行＝组内全部标的（含无期权成员，不受有没有期权对应影响，价格端取标的自身涨跌幅）；事件＝组主保费发生贵贱变化（判据复用 tri_state/prem_change_state，持平不计入），同向＝方向符合且趋势没有起来（变贵登记为下行保护需求抬升为登记约定）；格＝同向天数÷变化天数百分比＋档位分布小字；行按整体保费列降序＋前三标记；一律白字；变化天数<5 与兜底组不出数；实测依据写入脚注；不构成因果与买卖建议
 - [ ] v0.1.9 防御预判警报器改版：默认视图只给结论——顶部四卡（防御预判温度／定价高峰与预判拥挤／资金配合／证据质量）＋每组一张警报卡＋每只标的标签串，原主表七列读数（现货现价／份额变化／主力净比／下跌恐慌押注／上涨押注／其它信息）与公式全部折叠进「证据详情」，点开才看；结论层与折叠区调用同一套函数与阈值（cell_px／cell_mainnet／cell_bet／premium_band 原样复用），不另写第二套。新增判据：proxy_strength（覆盖率＞30%强／15–30%中／＜15%弱）、fund_class（份额日变化相对死区0.1%×主力净比绝对死区0.05pp→配合／背离／无信号／缺值，按标的去重计数）、peak_state（近20日滚动分位，80%／90%／95%三档＋高峰停留／高峰回落，窗口内有效观测＜5日或不足满窗即「样本不足」显「—」）、crowd_state（高位停留＋边际钝化＋推进受阻＋退出缓慢四维，叫「预判拥挤」不是仓位拥挤）、alert_level（证据不足＞显著拥挤＞预判拥挤＞防御升温＞观察＞拥挤松动＞静默七级）＋同类型警报24小时冷却降级为观察；持平一律叫「预判未更新／防御定价暂停」，不叫跟随；历史共现表改名「历史路径背景（折叠·仅记录）」，格内改叫「同向占比」，不作确认／因果／警报主依据
+- [ ] v0.1.10 可读性改版（仅界面/文案层，判据与数据零触碰）：顶部四卡人话化（①今天要不要升级警报②有没有高峰或拥挤——主标题禁写「样本不足」、窗口不足单独交代「暂不判定」③资金配合计数＋覆盖④自身/代理/无读数覆盖＋代理三档＋混合格数）；组卡改五行模板（状态标题｜今天＝变化／现在＝水平／为什么＝升级条件／证据＋下一步），走贵/走便宜后必带（当前档位），档位取 prof[lbl]['pct']与折叠区同源；成员方向标签冠「组主：」并带（代理），只给侧别升温摘要不逐项重复；图例缩到三条＋观察定义（观察＝有变化但未达到升级条件）；统计口径移「口径说明」折叠块（mix格数/分位窗口/死区/代理阈值全动态或引用同源常量）；路径表 summary 缩短一句话、展开后首行「看占比，不看因果」，其余口径文本逐字保留；冷却文案「同类型警报 24 小时内冷却」→「同类型24小时内不升级」（apply_cooldown 判据体逐字未动）
 
 **06r_interpret_report.py**
 - [ ] 判定逻辑全部复用规则层，本脚本零复制判定代码
@@ -536,7 +537,7 @@ _自动生成时间：2026-12-31 18:23:51_
 - **05b_structure_validation.py**：compute_structure_labels, define_events, compute_lead_time, stratified_event_study, conditional_hit_rate, baseline_compare, _share_signal_shared
 - **06_report.py**：build_a_section, build_b_section, run, _get_direction_tag, interpret_row, _persist_text, _wall_gloss, _capital_divergence_note, _collect_signals_for, _signal_line, _proxy_mech_for, _fmt_direction, _fmt_wall_dist, _fmt_own_label, _minor_proxy_notes, _fmt_shape_line, _rebalance_note, _data_dictionary, _dict_lookup, weather_commentary(已废弃,不再调用)
 - **06b_b2b_report.py**：run, build_b2b_report, _load_today, _build_a_section, _build_b_section, _build_quality_section, _fmt_iv, _fmt_skew, _fmt_pcr, _fmt_gex, _fmt_ratio, _wall_state_cn, _margin_cell, _sample_cell, _write_latest_with_guard, _read_latest_report_date, _shape_line
-- **06c_betting_card.py**：run, _write_card_status, _resolve_overlap_json, load_pair, load_overlap, load_index_names, idx_label, _as_float, tri_state, price_state, build_groups, cell_bet, cell_px, render, _other_info, _cls, _footnote, ratio_val_label, cell_valuation, dir_premium_ratio, dir_prem_rate, prem_state_label, prem_change_state, cell_prem_rate, premium_band, cell_mainnet, _owner_metrics, _owner_tiers, _owner_reading, _follow_history, _follow_events, _follow_rate, _tier_text, group_follow_table, proxy_strength, fund_class, _owner_states, _owner_series, _pct_rank, _roll_pctiles, _stay_len, _recent_had_high, _exit_lag, _crowd_flags, _window_ok, peak_state, crowd_state, pred_type, alert_level, owner_alert_profile, _ordered, evidence_grade, member_tags, _ev_cells, evidence_details, _prem_line, _dim_line, peak_crowd_line, group_alert_card, summary_cards, build_group_data, g_member_basis, mix_pair, apply_cooldown
+- **06c_betting_card.py**：run, _write_card_status, _resolve_overlap_json, load_pair, load_overlap, load_index_names, idx_label, _as_float, tri_state, price_state, build_groups, cell_bet, cell_px, render, _other_info, _cls, _footnote, ratio_val_label, cell_valuation, dir_premium_ratio, dir_prem_rate, prem_state_label, prem_change_state, cell_prem_rate, premium_band, cell_mainnet, _owner_metrics, _owner_tiers, _owner_reading, _follow_history, _follow_events, _follow_rate, _tier_text, group_follow_table, proxy_strength, fund_class, _owner_states, _owner_series, _pct_rank, _roll_pctiles, _stay_len, _recent_had_high, _exit_lag, _crowd_flags, _window_ok, peak_state, crowd_state, pred_type, alert_level, owner_alert_profile, _ordered, evidence_grade, member_tags, _ev_cells, evidence_details, _prem_line, _dim_line, peak_crowd_line, group_alert_card, summary_cards, build_group_data, g_member_basis, mix_pair, apply_cooldown, _chg_phrase, _today_line, _now_line, _why_line, _caliber_details
 - **06r_interpret_report.py**：run, build_verdict_block, build_stock_section, build_appendix, _verdict_a, build_long_history_section, build_long_history_pcr_section
 - **07_scorecard.py**：prepare, score_direction, score_wall, score_gex, score_momentum, score_share, score_margin, score_box_amp, score_box_life, summarize
 
@@ -765,6 +766,11 @@ _自动生成时间：2026-12-31 18:23:51_
 - v0.1.9: 新样式走新常量 EXTRA_CSS_V11 并在 render 里三段拼接 CSS＋EXTRA_CSS＋EXTRA_CSS_V11（CSS 是多行常量，update_constant 只支持单行赋值）；折叠块 details.path 的 summary 须清 list-style 与 webkit 标记，否则原生三角与自定义箭头同时出现
 - v0.1.9: summary_cards 用了 Counter，06c 顶部原无该导入——发布声明必须带 add_import（from collections import Counter），漏则在隔离渲染时才 NameError，而 render 外层 fail-soft 会把整页降级成兜底壳，只从产物变小不容易发现
 - v0.1.9: 结论标签一律不上涨跌色（警报卡边框只用 lv-alert／lv-warn／lv-calm 区分「需要留意／静默」，不编码方向）；颜色仍只编码「比昨日贵／便宜」
+- v0.1.10(可读性): 组卡「今天」行的当前档位必须取 prof[lbl]['pct']（ratio_val_label/prem_state_label 同源），禁另写一套比较；变化方向与当前档位相反时用「当前仍X」，档位缺值写（当前缺值），括号不得省略——「走贵」不等于已经很贵，漏档位即制造方向歧义
+- v0.1.10: 卡②主标题禁写「样本不足」（方案明令），窗口不足组单独交代「窗口不足，暂不判定」；可判定计数＝组主数减窗口不足组数；__other__ 兜底组不得混入温度/高峰/拥挤/可判定任何统计（沿用 v0.1.9 红线）
+- v0.1.10: group_alert_card 新增可选参 proxy_tags=None（向后兼容，render 传入用于证据行代理三档计数）；verdict 五元组仍必须由 build_group_data 传入（含冷却后等级），禁卡内重算——重算得未冷却等级，顶部与组卡两种说法
+- v0.1.10: 「口径说明」折叠块复用 details.path 样式（无新 CSS 常量、无新 add_import，Counter 已在 v0.1.9 导入）；mix_n/mix_d 由 render 动态传入、阈值引用 PEAK_*/FUND_*/PROXY_* 同源常量，禁写死数字——数据刷新后写死即事实漂移（旧笔记 76/184 是 v1.1 规划期口径，现行 mix_pair 判据实测 15/92）
+- v0.1.10: member_tags 方向只给侧别摘要（下跌侧升温/上涨侧升温/双向升温/双侧保费回落/预判未更新/缺值／无对照），代理行冠「组主：」带（代理），禁逐项重复组卡走贵/走便宜；自身读数行（组主本人）不带代理；标签白字不上涨跌色
 
 **06r_interpret_report.py**
 - 本报告含判断性结论（看多/风险计数、机制判定），**禁止对外发布**
